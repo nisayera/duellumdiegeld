@@ -22,7 +22,8 @@ Auf der Hauptseite unter 📱 erscheint ein QR-Code. Jeder Spieler scannt ihn, t
 Die Verbindung läuft per WebRTC direkt zwischen den Geräten (Vermittlung über den kostenlosen PeerJS-Server), ein eigener Server ist nicht nötig. Alle Geräte brauchen Internet.
 
 ## Features
-- 167 eingebaute Schätzfragen mit je 2 Hinweisen – überwiegend mit großen Zahlenbereichen (Höhen, Längen, Jahreszahlen, Rekorde, Kombinatorik)
+- 302 eingebaute Schätzfragen mit je 2 Hinweisen – überwiegend mit großen Zahlenbereichen
+- Gespielte Fragen werden gemerkt: neue Fragen kommen immer zuerst, auch über mehrere Spielabende
 - Ausführliche Regeln: Poker-Basics, Spielzüge, Side-Pots, Spielen ohne Croupier, Chips aufteilen
 - Anfänger-Hilfe: kurze Erklärung bei jedem Schritt
 - Pot-Rechner im Moderator-Modus für All-ins und Side-Pots

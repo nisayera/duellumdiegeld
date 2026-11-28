@@ -8,6 +8,7 @@
 const LS_STATE = 'sp_state_v1';
 const LS_CUSTOM = 'sp_custom_q_v1';
 const LS_PREFS = 'sp_prefs_v1';
+const LS_PLAYED = 'sp_played_v1';
 
 const PHASES = ['intro', 'question', 'bet0', 'hint1', 'bet1', 'hint2', 'bet2', 'showdown', 'result'];
 const PHASE_LABEL = {
@@ -90,6 +91,33 @@ function getCustom() { return load(LS_CUSTOM, []); }
 function questionPool(builtin) {
   const custom = getCustom();
   return (builtin ? (window.BUILTIN_QUESTIONS || []) : []).concat(custom);
+}
+/* ---------- Gespielte Fragen merken (über Spiele hinweg) ---------- */
+function getPlayed() {
+  let p = load(LS_PLAYED, null);
+  if (!Array.isArray(p)) {
+    // Erststart mit Gedächtnis: die alten Fragensätze (b…, n…) gelten als schon gespielt
+    p = (window.BUILTIN_QUESTIONS || []).map((q) => q.id).filter((id) => /^[bn]\d/.test(id));
+    store(LS_PLAYED, p);
+  }
+  return p;
+}
+function markPlayed(q) {
+  if (!q || !q.id) return;
+  const p = getPlayed();
+  if (!p.includes(q.id)) { p.push(q.id); store(LS_PLAYED, p); }
+}
+// Neue Fragen zuerst (gemischt), danach die schon gespielten (gemischt)
+function buildDeck(pool) {
+  const played = new Set(getPlayed());
+  const fresh = pool.filter((q) => !played.has(q.id));
+  const old = pool.filter((q) => played.has(q.id));
+  return shuffle(fresh).concat(shuffle(old));
+}
+function poolStats(builtin) {
+  const pool = questionPool(builtin); const played = new Set(getPlayed());
+  const fresh = pool.filter((q) => !played.has(q.id)).length;
+  return { total: pool.length, fresh, played: pool.length - fresh };
 }
 
 /* ---------- Sprachausgabe & Ton ---------- */
@@ -197,7 +225,7 @@ function startGame(cfg) {
     nextId: cfg.names.length,
     round: 0,
     dealer: -1,
-    deck: shuffle(pool),
+    deck: buildDeck(pool),
     deckPos: 0,
     r: null
   };
@@ -225,6 +253,7 @@ function newRound() {
 
   if (S.deckPos >= S.deck.length) { S.deck = shuffle(S.deck); S.deckPos = 0; }
   const q = S.deck[S.deckPos++];
+  markPlayed(q);
 
   S.r = {
     q, phase: 'intro', level: lvl, sb, bb, levelUp: S.round > 1 && lvl > prevLvl,
@@ -453,6 +482,7 @@ function swapQuestion() {
   snap();
   if (S.deckPos >= S.deck.length) { S.deck = shuffle(S.deck); S.deckPos = 0; }
   S.r.q = S.deck[S.deckPos++];
+  markPlayed(S.r.q);
   S.r.estimates = {};
   save(); render(); announce();
 }
@@ -625,8 +655,9 @@ function renderSetup() {
       <div id="chip-plan">${chipTable(Number(pr.startStack) || 0, pr.players.length, pr.chips, parseSchedule(pr.schedule))}</div>
     </section>
     <section class="panel row">
-      <div class="pool"><b>${pool}</b> Fragen im Topf, davon <b>${getCustom().length}</b> eigene</div>
+      <div class="pool"><b>${pool}</b> Fragen im Topf, davon <b>${getCustom().length}</b> eigene<br><small><b>${poolStats(pr.builtin).fresh}</b> davon noch nie gespielt${poolStats(pr.builtin).played ? ` · ${poolStats(pr.builtin).played} schon gespielt (kommen erst, wenn die neuen durch sind)` : ''}</small></div>
       <div class="row-btns">
+        ${poolStats(pr.builtin).played ? '<button class="btn ghost" data-act="reset-played">Gespielte zurücksetzen</button>' : ''}
         <button class="btn ghost" data-act="open" data-modal="questions">Fragen verwalten</button>
         <button class="btn ghost" data-act="open" data-modal="rules">Spielregeln</button>
       </div>
@@ -1219,6 +1250,7 @@ document.addEventListener('click', (e) => {
     }
     case 'preset': $('#raise-to').value = el.dataset.v; break;
     case 'swap': swapQuestion(); break;
+    case 'reset-played': store(LS_PLAYED, []); toast('Alle Fragen gelten wieder als neu.'); render(); break;
     case 'help-toggle': S.settings.help = !S.settings.help; save(); render(); break;
     case 'rules-at': rulesTab = el.dataset.tab; modal = 'rules'; render(); break;
     case 'rules-tab': rulesTab = el.dataset.tab; render(); document.querySelector('.modal')?.scrollTo(0, 0); break;
