@@ -12,6 +12,8 @@ window.Remote = (() => {
   let err = '';
   let pendingRender = false;
   let retryAt = 0;
+  let ctlOpen = false;
+  document.addEventListener('toggle', (e) => { if (e.target.classList && e.target.classList.contains('ctl-join')) ctlOpen = e.target.open; }, true);
   const conns = new Map(); // connectionId -> { conn, pid }
 
   /* ---------- Hilfen ---------- */
@@ -32,10 +34,14 @@ window.Remote = (() => {
     if (!S.room) { S.room = randId(); store(LS_STATE, S); }
     return S.room;
   }
-  function joinUrl() {
+  function hostKey() {
+    if (!S.hostKey) { S.hostKey = Math.random().toString(36).slice(2, 10); store(LS_STATE, S); }
+    return S.hostKey;
+  }
+  function joinUrl(ctl) {
     const u = new URL('player.html', location.href);
     u.search = location.search;
-    u.hash = roomId();
+    u.hash = roomId() + (ctl ? '.' + hostKey() : '');
     return u.toString();
   }
   function isLinked(pid) {
@@ -97,7 +103,10 @@ window.Remote = (() => {
   }
 
   function send(entry, msg) {
-    try { if (entry.conn.open) entry.conn.send(msg || view(entry.pid)); } catch { /* egal */ }
+    try { if (entry.conn.open) entry.conn.send(msg || view(entry.pid, entry.ctl)); } catch { /* egal */ }
+  }
+  function notifyCtl(msg) {
+    for (const e of conns.values()) if (e.ctl) send(e, { t: 'info', msg: String(msg) });
   }
   function broadcast() {
     if (!peer) return;
@@ -108,7 +117,10 @@ window.Remote = (() => {
   function onData(entry, d) {
     if (!d || typeof d !== 'object' || !S) return;
     switch (d.t) {
-      case 'hello': send(entry); break;
+      case 'hello':
+        if (d.key && S.hostKey && d.key === S.hostKey) entry.ctl = true;
+        send(entry); break;
+      case 'ctl': onCtl(entry, d); break;
       case 'claim': {
         const p = S.players.find((x) => x.id === d.pid);
         if (!p) return send(entry, { t: 'error', msg: 'Diesen Spieler gibt es nicht mehr.' });
@@ -139,12 +151,12 @@ window.Remote = (() => {
     }
   }
 
-  function handleAct(entry, d) {
+  function handleAct(entry, d, onBehalf) {
     if (!isChips() || S.screen !== 'game') return;
     const r = S.r;
     if (!r.phase.startsWith('bet') || r.betDone || r.toAct < 0 || d.phase !== r.phase) return send(entry);
     const p = P(r.toAct);
-    if (p.id !== entry.pid) return send(entry, { t: 'error', msg: 'Du bist gerade nicht dran.' });
+    if (onBehalf ? d.pid !== p.id : p.id !== entry.pid) return send(entry, { t: 'error', msg: onBehalf ? 'Inzwischen ist jemand anderes dran.' : 'Du bist gerade nicht dran.' });
     const h = H(p);
     const maxTo = maxToFor(p);
     const minTo = Math.min(r.currentBet === 0 ? r.bb : r.currentBet + r.minRaise, maxTo);
@@ -158,14 +170,74 @@ window.Remote = (() => {
       const v = Math.floor(Number(d.v));
       if (!(v >= minTo)) return send(entry, { t: 'error', msg: `Mindestens ${fmt(minTo)}.` });
       const target = Math.min(v, maxTo);
+      const add = target - h.inRound;
       act('raise', target);
-      msg = `${p.name} ${wasOpen ? 'setzt' : 'erhöht auf'} ${fmt(target)}`;
+      msg = `${p.name} ${wasOpen ? 'setzt' : 'erhöht auf'} ${fmt(target)} (legt ${fmt(add)} dazu)`;
     } else return;
     toast(msg);
   }
 
+  /* ---------- Spielleiter-Fernbedienung ---------- */
+  function onCtl(entry, d) {
+    if (!entry.ctl) return send(entry, { t: 'error', msg: 'Kein Spielleiter-Zugang – bitte den Spielleiter-QR-Code scannen.' });
+    if (!S || S.screen !== 'game' || !S.r) return send(entry);
+    const r = S.r;
+    switch (d.cmd) {
+      case 'next':
+        if (!primaryLabel()) return send(entry, { t: 'error', msg: 'Erst muss die Setzrunde fertig sein.' });
+        if (d.phase && d.phase !== r.phase) return send(entry);
+        next(); break;
+      case 'undo': undo(); break;
+      case 'swap': if (['intro', 'question'].includes(r.phase)) swapQuestion(); break;
+      case 'timer': if (timer.int) { stopTimer(); render(); } else startTimer(); break;
+      case 'act': handleAct(entry, d, true); break;
+      case 'est': {
+        const v = Number(d.v);
+        if (d.v === null || d.v === '') delete r.estimates[d.pid]; else if (isFinite(v)) r.estimates[d.pid] = v;
+        save(); softRender(); break;
+      }
+      case 'contrib': { const v = Number(d.v); r.contrib = r.contrib || {}; if (isFinite(v)) r.contrib[d.pid] = v; save(); softRender(); break; }
+      case 'potcalc': r.potCalc = !r.potCalc; save(); render(); break;
+      case 'report':
+        blockQuestion(r.q, d.reason || 'vom Spielleiter gemeldet');
+        notifyCtl('Frage gemeldet – sie kommt nicht wieder.');
+        if (['intro', 'question'].includes(r.phase)) swapQuestion(); else render();
+        break;
+    }
+    broadcast();
+  }
+  function ctlView() {
+    if (!S || S.screen !== 'game' || !S.r) return { screen: S ? S.screen : 'setup' };
+    const r = S.r;
+    let turn = null;
+    if (isChips() && r.toAct >= 0 && r.phase.startsWith('bet') && !r.betDone) {
+      const p = P(r.toAct); const h = H(p);
+      const toCall = Math.min(Math.max(0, r.currentBet - h.inRound), p.stack);
+      const maxTo = maxToFor(p);
+      const minTo = Math.min(r.currentBet === 0 ? r.bb : r.currentBet + r.minRaise, maxTo);
+      turn = { pid: p.id, name: p.name, toCall, maxTo, minTo, canRaise: maxTo > r.currentBet && maxTo - h.inRound > toCall, atCap: maxTo < h.inRound + p.stack, currentBet: r.currentBet, inRound: h.inRound, stack: p.stack, pot: pot(), step: r.sb, linked: isLinked(p.id) };
+    }
+    const has = (p) => r.estimates[p.id] != null && !isNaN(r.estimates[p.id]);
+    const contenders = isChips() ? S.players.filter((p) => r.hand[p.id] && !r.hand[p.id].folded) : S.players.filter((p) => !p.out);
+    return {
+      screen: 'game', label: primaryLabel(), phase: r.phase, canUndo: history.length > 0,
+      canSwap: ['intro', 'question'].includes(r.phase), timer: timer.int ? timer.left : 0, timerSec: S.settings.timer || 60,
+      turn,
+      estDone: contenders.filter(has).length, estTotal: contenders.length,
+      showdown: r.phase === 'showdown' ? {
+        list: contenders.map((p) => ({ id: p.id, name: p.name, est: has(p) ? r.estimates[p.id] : null, contrib: r.contrib ? r.contrib[p.id] : null, linked: isLinked(p.id) })),
+        canPot: !isChips() && !isQuiz(), potCalc: !!r.potCalc
+      } : null
+    };
+  }
+
   /* ---------- Sicht eines Spielers (nichts Geheimes!) ---------- */
-  function view(pid) {
+  function view(pid, ctl) {
+    const v = viewPlayer(pid);
+    if (ctl) v.ctl = ctlView();
+    return v;
+  }
+  function viewPlayer(pid) {
     const base = { t: 'state', room: S ? S.room : null };
     if (!S || S.screen === 'setup' || !S.r) return { ...base, screen: 'setup' };
     const r = S.r; const ph = r.phase; const pi = PHASES.indexOf(ph);
@@ -174,7 +246,7 @@ window.Remote = (() => {
       const h = r.hand[p.id];
       const e = r.estimates[p.id];
       return {
-        id: p.id, name: p.name, stack: chips ? p.stack : null, out: p.out,
+        id: p.id, name: p.name, stack: chips ? p.stack : null, score: p.score || 0, out: p.out,
         bet: h && !r.result ? h.inRound : 0, folded: !!(h && h.folded), allIn: !!(h && h.allIn),
         dealer: i === S.dealer, sb: i === r.sbIdx, bb: i === r.bbIdx,
         linked: isLinked(p.id), estDone: e != null && !isNaN(e)
@@ -199,7 +271,7 @@ window.Remote = (() => {
         me.turn = { toCall, maxTo, minTo, canRaise: maxTo > r.currentBet && maxTo - h.inRound > toCall, atCap: maxTo < h.inRound + p.stack, currentBet: r.currentBet, inRound: h.inRound, pot: pot(), step: r.sb };
       }
     }
-    const result = ph === 'result' && r.result ? { ranking: r.result.ranking, pots: r.result.pots || [], foldWin: r.foldWin || null } : null;
+    const result = ph === 'result' && r.result ? { ranking: r.result.ranking, pots: r.result.pots || [], foldWin: r.foldWin || null, points: r.result.points || null } : null;
     return {
       ...base, screen: S.screen, mode: S.settings.mode, round: S.round, rounds: S.settings.rounds,
       sb: r.sb, bb: r.bb, levelUp: r.levelUp, phase: ph,
@@ -235,6 +307,17 @@ window.Remote = (() => {
           <div class="row-btns"><input type="text" readonly value="${esc(url)}" id="join-url"><button class="btn ghost sm" data-act="copy-url">Kopieren</button></div>
         </div>
       </div>
+      <details class="ctl-join" ${ctlOpen ? 'open' : ''}>
+        <summary><b>Spielleiter-Handy</b> – das Spiel vom Handy aus steuern</summary>
+        <div class="join">
+          <div class="qr">${qrSvg(joinUrl(true))}</div>
+          <div class="join-info">
+            <p class="sub">Mit diesem Code steuert ein Handy das Spiel: weiter schalten, zurück, Fragen tauschen, für Spieler ohne Handy setzen und Schätzungen eintragen. Der Spielleiter kann trotzdem selbst mitspielen.</p>
+            <p class="sub small"><b>Nur dem Spielleiter zeigen</b> – wer diesen Code hat, kann das Spiel steuern.</p>
+            <p class="sub small">${[...conns.values()].filter((e) => e.ctl && e.conn.open).length ? '<span class="dot on"></span> Spielleiter-Handy verbunden' : '<span class="dot"></span> Noch kein Spielleiter-Handy verbunden'}</p>
+          </div>
+        </div>
+      </details>
       <h3 class="mini-h">Spieler</h3>
       <div class="linked">${S.players.map((p) => `
         <div class="lk ${isLinked(p.id) ? 'on' : ''}"><span class="dot ${isLinked(p.id) ? 'on' : ''}"></span><b>${esc(p.name)}</b>
@@ -266,7 +349,7 @@ window.Remote = (() => {
     return n ? `<span class="badge">${n}</span>` : '';
   }
 
-  return { start, destroy, broadcast, renderModal, onClick, isLinked, linkedCount, badge, view, get status() { return status; } };
+  return { start, destroy, broadcast, notifyCtl, renderModal, onClick, isLinked, linkedCount, badge, view, get status() { return status; } };
 })();
 
 // Falls ein laufendes Spiel schon angezeigt wird (Seite neu geladen): Verbindung starten

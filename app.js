@@ -9,8 +9,12 @@ const LS_STATE = 'sp_state_v1';
 const LS_CUSTOM = 'sp_custom_q_v1';
 const LS_PREFS = 'sp_prefs_v1';
 const LS_PLAYED = 'sp_played_v1';
+const LS_BLOCKED = 'sp_blocked_v1';
+const LEVELS = [[1, 'Leicht'], [2, 'Mittel'], [3, 'Schwer']];
 
 const PHASES = ['intro', 'question', 'bet0', 'hint1', 'bet1', 'hint2', 'bet2', 'showdown', 'result'];
+const QUIZ_PHASES = ['question', 'hint1', 'hint2', 'showdown', 'result'];
+const QUIZ_POINTS = [3, 2, 1]; // Punkte für Platz 1–3, Volltreffer +2
 const PHASE_LABEL = {
   intro: 'Blinds', question: 'Frage', bet0: 'Setzen 1', hint1: 'Hinweis 1', bet1: 'Setzen 2',
   hint2: 'Hinweis 2', bet2: 'Setzen 3', showdown: 'Aufdecken', result: 'Auflösung'
@@ -34,6 +38,7 @@ const DEFAULT_PREFS = {
   voice: '',
   rate: 1,
   help: true,
+  uiScale: 1,
   remote: true,
   builtin: true
 };
@@ -102,10 +107,28 @@ function selectedCats(pr) {
   if (!pr || !Array.isArray(pr.cats)) return all;
   return pr.cats.filter((id) => all.includes(id));
 }
-function questionPool(builtin, cats) {
+function selectedLevels(pr) {
+  const l = pr && Array.isArray(pr.levels) ? pr.levels.filter((x) => [1, 2, 3].includes(x)) : null;
+  return l || [1, 2, 3];
+}
+const qLevel = (q) => q.lvl || 2;
+/* ---------- Gemeldete Fragen (kommen nie wieder) ---------- */
+function getBlocked() { return load(LS_BLOCKED, []); }
+function blockedIds() { return new Set(getBlocked().map((b) => b.id)); }
+function blockQuestion(q, reason) {
+  if (!q || !q.id) return;
+  const list = getBlocked().filter((b) => b.id !== q.id);
+  list.push({ id: q.id, q: q.q, a: q.a, unit: q.unit || '', reason: reason || '', at: new Date().toISOString().slice(0, 10) });
+  store(LS_BLOCKED, list);
+}
+function unblockQuestion(id) { store(LS_BLOCKED, getBlocked().filter((b) => b.id !== id)); }
+function questionPool(builtin, cats, levels) {
   const custom = getCustom().map((q) => ({ ...q, cat: 'eigene' }));
-  const pool = (builtin ? (window.BUILTIN_QUESTIONS || []) : []).concat(custom);
-  return cats ? pool.filter((q) => cats.includes(q.cat)) : pool;
+  const blocked = blockedIds();
+  let pool = (builtin ? (window.BUILTIN_QUESTIONS || []) : []).concat(custom).filter((q) => !blocked.has(q.id));
+  if (cats) pool = pool.filter((q) => cats.includes(q.cat));
+  if (levels) pool = pool.filter((q) => q.cat === 'eigene' || levels.includes(qLevel(q)));
+  return pool;
 }
 /* ---------- Gespielte Fragen merken (über Spiele hinweg) ---------- */
 function getPlayed() {
@@ -129,8 +152,8 @@ function buildDeck(pool) {
   const old = pool.filter((q) => played.has(q.id));
   return shuffle(fresh).concat(shuffle(old));
 }
-function poolStats(builtin, cats) {
-  const pool = questionPool(builtin, cats); const played = new Set(getPlayed());
+function poolStats(builtin, cats, levels) {
+  const pool = questionPool(builtin, cats, levels); const played = new Set(getPlayed());
   const fresh = pool.filter((q) => !played.has(q.id)).length;
   return { total: pool.length, fresh, played: pool.length - fresh };
 }
@@ -213,6 +236,8 @@ function undo() {
 
 /* ---------- Spieler / Positionen ---------- */
 const isChips = () => S && S.settings.mode === 'chips';
+const isQuiz = () => S && S.settings.mode === 'quiz';
+const phaseList = () => (isQuiz() ? QUIZ_PHASES : PHASES);
 const P = (idx) => S.players[idx];
 const H = (p) => S.r.hand[p.id];
 function seatNext(idx, pred) {
@@ -237,14 +262,16 @@ function levelFor(round) { return Math.min(Math.floor((round - 1) / S.settings.l
 
 /* ---------- Spielstart ---------- */
 function startGame(cfg) {
-  const pool = questionPool(cfg.builtin, cfg.cats);
+  const pool = questionPool(cfg.builtin, cfg.cats, cfg.levels);
   S = {
     screen: 'game',
     settings: {
       mode: cfg.mode, startStack: cfg.startStack, schedule: cfg.schedule, levelEvery: cfg.levelEvery,
-      rounds: cfg.rounds, timer: cfg.timer, tts: cfg.tts, help: cfg.help, remote: cfg.remote, cap: cfg.cap, rebuyUntil: cfg.rebuyUntil
+      rounds: cfg.mode === 'quiz' && !cfg.rounds ? 10 : cfg.rounds, timer: cfg.timer, tts: cfg.tts, help: cfg.help, remote: cfg.remote, cap: cfg.cap, rebuyUntil: cfg.rebuyUntil
     },
-    players: cfg.names.map((n, i) => ({ id: 'p' + i, name: n, stack: cfg.mode === 'chips' ? cfg.startStack : 0, out: false })),
+    players: cfg.names.map((n, i) => ({ id: 'p' + i, name: n, stack: cfg.mode === 'chips' ? cfg.startStack : 0, out: false, score: 0 })),
+    stats: { rounds: [], folds: {}, allins: {}, raises: {} },
+    hostKey: Math.random().toString(36).slice(2, 10),
     nextId: cfg.names.length,
     round: 0,
     dealer: -1,
@@ -299,10 +326,13 @@ function newRound() {
     fxChips(P(bbIdx).id, 'pot', putChips(P(bbIdx), bb));
     S.r.currentBet = Math.max(H(P(sbIdx)).inRound, H(P(bbIdx)).inRound);
   }
+  if (isQuiz()) r0QuizSetup();
   S.screen = 'game';
   save(); renderScene();
   announce();
+  if (isQuiz() && S.settings.timer > 0) startTimer();
 }
+function r0QuizSetup() { S.r.phase = 'question'; S.r.levelUp = false; }
 
 function endGame() {
   stopTimer();
@@ -311,6 +341,9 @@ function endGame() {
   if (isChips()) {
     const w = S.players.slice().sort((a, b) => b.stack - a.stack)[0];
     speak(`Spielende! ${w.name} gewinnt mit ${fmt(w.stack)} Chips.`);
+  } else if (isQuiz()) {
+    const w = S.players.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0];
+    speak(`Die Aufwärmrunde ist vorbei! ${w.name} gewinnt mit ${w.score || 0} Punkten.`);
   } else speak('Spielende! Danke fürs Mitspielen.');
 }
 
@@ -373,6 +406,7 @@ function act(type, amount) {
     }
   }
   if (!r.acted.includes(p.id)) r.acted.push(p.id);
+  statCount(type === 'fold' ? 'folds' : type === 'raise' && (p.stack === 0 || h.total >= capAmount()) ? 'allins' : type === 'raise' ? 'raises' : null, p.id);
   fxChips(p.id, 'pot', before - p.stack);
   afterAction(idx);
 }
@@ -386,9 +420,101 @@ function finishByFold(winner) {
   r.result = { ranking: [], pots: [{ amount, winners: [winner.id] }] };
   r.phase = 'result';
   r.toAct = -1;
+  recordRound({ foldWin: { id: winner.id, amount }, pots: [{ amount, winners: [winner.id] }] });
   stopTimer();
   save(); render();
   speak(`${winner.name} gewinnt den Pot von ${fmt(amount)}, alle anderen haben gepasst. Die richtige Antwort war ${spokenAnswer()}.`);
+}
+
+/* ---------- Statistik & Preise ---------- */
+function ensureStats() { if (!S.stats) S.stats = { rounds: [], folds: {}, allins: {}, raises: {} }; return S.stats; }
+function statCount(key, pid) { if (!key) return; const s = ensureStats(); s[key][pid] = (s[key][pid] || 0) + 1; }
+function recordRound(extra) {
+  const r = S.r; const a = Number(r.q.a); const s = ensureStats();
+  const rel = (d) => (a !== 0 ? d / Math.abs(a) : d);
+  s.rounds.push(Object.assign({
+    round: S.round, qid: r.q.id, q: r.q.q, a, unit: r.q.unit || '',
+    est: (r.result && r.result.ranking || []).map((x) => ({ id: x.id, est: x.est, rel: rel(x.dist), dist: x.dist })),
+    stacks: isChips() ? Object.fromEntries(S.players.map((p) => [p.id, p.stack])) : null,
+    scores: isQuiz() ? Object.fromEntries(S.players.map((p) => [p.id, p.score || 0])) : null
+  }, extra || {}));
+}
+function computeAwards() {
+  const s = ensureStats(); const R2 = s.rounds; const name = (id) => (byId(id) ? byId(id).name : '?');
+  const awards = [];
+  const best = {}; let top = null; let worst = null;
+  R2.forEach((rd) => {
+    if (!rd.est.length) return;
+    const min = Math.min(...rd.est.map((e) => e.dist));
+    rd.est.forEach((e) => {
+      if (Math.abs(e.dist - min) < 1e-9) best[e.id] = (best[e.id] || 0) + 1;
+      if (!top || e.rel < top.rel) top = { ...e, rd };
+      if (!worst || e.rel > worst.rel) worst = { ...e, rd };
+    });
+  });
+  const maxOf = (obj) => { let id = null; let v = 0; Object.entries(obj).forEach(([k, n]) => { if (n > v) { v = n; id = k; } }); return id ? { id, v } : null; };
+  const b = maxOf(best);
+  if (b) awards.push({ icon: 'crown', title: 'Schätzkönig', who: name(b.id), why: `${b.v}× am nächsten dran` });
+  if (top) awards.push({ icon: 'target', title: top.dist === 0 ? 'Volltreffer' : 'Knappster Treffer', who: name(top.id), why: top.dist === 0 ? `exakt ${fmt(top.rd.a)} ${top.rd.unit} getroffen` : `nur ${fmt(Math.round(top.rel * 1000) / 10)} % daneben (${fmt(top.est)} statt ${fmt(top.rd.a)})` });
+  if (isChips()) {
+    const bluff = {}; let pot = null;
+    R2.forEach((rd) => {
+      if (rd.foldWin) bluff[rd.foldWin.id] = (bluff[rd.foldWin.id] || 0) + 1;
+      (rd.pots || []).forEach((p) => { if (!pot || p.amount > pot.amount) pot = { ...p, rd }; });
+      if (rd.foldWin && (!pot || rd.foldWin.amount > pot.amount)) pot = { amount: rd.foldWin.amount, winners: [rd.foldWin.id], rd };
+    });
+    const bl = maxOf(bluff);
+    if (bl) awards.push({ icon: 'mask', title: 'Bluff-Meister', who: name(bl.id), why: `${bl.v}× gewonnen, weil alle anderen gepasst haben` });
+    if (pot) awards.push({ icon: 'chips', title: 'Größter Pot', who: pot.winners.map(name).join(' & '), why: `${fmt(pot.amount)} Chips in Runde ${pot.rd.round}` });
+    const z = maxOf(s.allins);
+    if (z) awards.push({ icon: 'fire', title: 'Zocker', who: name(z.id), why: `${z.v}× All-in oder aufs Maximum` });
+    const f = maxOf(s.folds);
+    if (f && f.v >= 2) awards.push({ icon: 'shield', title: 'Vorsichtig', who: name(f.id), why: `${f.v}× gepasst` });
+    // Comeback: größter Anstieg vom Tiefpunkt bis zum Ende
+    let cb = null;
+    S.players.forEach((p) => {
+      const series = [S.settings.startStack].concat(R2.map((rd) => (rd.stacks ? rd.stacks[p.id] : null)).filter((x) => x != null));
+      const low = Math.min(...series); const end = series[series.length - 1];
+      if (low < S.settings.startStack * 0.5 && end - low > 0 && (!cb || end - low > cb.gain)) cb = { id: p.id, gain: end - low, low };
+    });
+    if (cb) awards.push({ icon: 'rocket', title: 'Comeback', who: name(cb.id), why: `von ${fmt(cb.low)} wieder auf ${fmt(cb.low + cb.gain)} Chips` });
+  }
+  if (worst && worst.rel > 0.25) awards.push({ icon: 'cloud', title: 'Weit daneben', who: name(worst.id), why: `${fmt(worst.est)} statt ${fmt(worst.rd.a)} ${worst.rd.unit}`.trim() });
+  return awards;
+}
+const AWARD_ICON = {
+  crown: '<path d="M3 17h18l-2-10-5 5-2-6-2 6-5-5z"/><path d="M5 21h14"/>',
+  target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>',
+  mask: '<path d="M3 7c3-2 15-2 18 0 0 7-4 11-9 11S3 14 3 7z"/><path d="M8 11h2M14 11h2"/>',
+  chips: '<ellipse cx="12" cy="7" rx="8" ry="3"/><path d="M4 7v5c0 1.7 3.6 3 8 3s8-1.3 8-3V7"/><path d="M4 12v5c0 1.7 3.6 3 8 3s8-1.3 8-3v-5"/>',
+  fire: '<path d="M12 3c1 4 6 6 6 11a6 6 0 0 1-12 0c0-3 2-5 3-6 0 2 1 3 2 3 0-3 0-5 1-8z"/>',
+  shield: '<path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6z"/>',
+  rocket: '<path d="M14 4c3 0 6 3 6 6l-7 7-3-3z"/><path d="M10 14l-3 3M7 13l-3 1 2-4 4-1M11 17l-1 3 4-2 1-4"/>',
+  cloud: '<path d="M7 18a4 4 0 0 1 0-8 5 5 0 0 1 9.6-1.5A3.5 3.5 0 0 1 17 18z"/>'
+};
+// Verlaufsgrafik: Chips (Chip-Modus) oder Punkte (Aufwärmrunde) pro Runde
+function historyChart() {
+  const s = ensureStats(); const R2 = s.rounds;
+  const key = isChips() ? 'stacks' : isQuiz() ? 'scores' : null;
+  if (!key || R2.length < 2) return '';
+  const start = isChips() ? S.settings.startStack : 0;
+  const series = S.players.map((p) => [start].concat(R2.map((rd) => (rd[key] && rd[key][p.id] != null ? rd[key][p.id] : 0))));
+  const W = 720; const H2 = 260; const padL = 52; const padR = 16; const padT = 14; const padB = 28;
+  const maxV = Math.max(1, ...series.flat()); const n = series[0].length;
+  const x = (i) => padL + (i * (W - padL - padR)) / Math.max(1, n - 1);
+  const y = (v) => padT + (1 - v / maxV) * (H2 - padT - padB);
+  const COLORS = ['#e0443e', '#4f7be8', '#d8ab57', '#1f8a5b', '#b04a9a', '#2a8fb8', '#c46a1f', '#7b52d6', '#9a8f8a', '#e0457b'];
+  const ticks = [0, 0.5, 1].map((f) => Math.round(maxV * f));
+  return `
+    <figure class="chart">
+      <figcaption>${isChips() ? 'Chips im Verlauf' : 'Punkte im Verlauf'}</figcaption>
+      <svg viewBox="0 0 ${W} ${H2}" role="img" aria-label="${isChips() ? 'Chipverlauf' : 'Punkteverlauf'} aller Spieler">
+        ${ticks.map((t) => `<line x1="${padL}" x2="${W - padR}" y1="${y(t)}" y2="${y(t)}" class="grid"/><text x="${padL - 8}" y="${y(t) + 4}" class="tick" text-anchor="end">${fmt(t)}</text>`).join('')}
+        <text x="${padL}" y="${H2 - 6}" class="tick">Start</text><text x="${W - padR}" y="${H2 - 6}" class="tick" text-anchor="end">Runde ${R2[R2.length - 1].round}</text>
+        ${series.map((sr, i) => `<polyline points="${sr.map((v, k) => `${x(k).toFixed(1)},${y(v).toFixed(1)}`).join(' ')}" fill="none" stroke="${COLORS[i % COLORS.length]}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>`).join('')}
+      </svg>
+      <div class="legend">${S.players.map((p, i) => `<span><i style="background:${COLORS[i % COLORS.length]}"></i>${esc(p.name)}</span>`).join('')}</div>
+    </figure>`;
 }
 
 /* ---------- Auflösung / Side-Pots ---------- */
@@ -447,8 +573,20 @@ function resolveShowdown() {
     pots = res.pots;
     Object.entries(res.payout).forEach(([id, v]) => { byId(id).stack += v; fxChips('pot', id, v); });
   }
-  r.result = { ranking, pots, modPot };
+  let points = null;
+  if (isQuiz()) {
+    points = {};
+    let place = 0; let k = 0;
+    while (k < ranking.length) {
+      const same = ranking.filter((x) => Math.abs(x.dist - ranking[k].dist) < 1e-9);
+      same.forEach((x) => { points[x.id] = (QUIZ_POINTS[place] || 0) + (x.dist === 0 ? 2 : 0); });
+      place += same.length; k += same.length;
+    }
+    Object.entries(points).forEach(([id, v]) => { byId(id).score = (byId(id).score || 0) + v; });
+  }
+  r.result = { ranking, pots, modPot, points };
   r.phase = 'result';
+  recordRound({ pots });
   stopTimer();
   save(); render();
   let txt = `${pick(['Die richtige Antwort lautet …', 'Und die Lösung ist …', 'Richtig ist …'])} ${spokenAnswer()}!`;
@@ -466,14 +604,34 @@ const byId = (id) => S.players.find((p) => p.id === id);
 function spokenAnswer() { const q = S.r.q; return `${fmtYear(q, Number(q.a))} ${q.unit || ''}`.trim(); }
 
 /* ---------- Phasen-Steuerung ---------- */
+function isLastRound() {
+  return (S.settings.rounds && S.round >= S.settings.rounds) || (isChips() && S.players.filter((p) => !p.out && p.stack > 0).length < 2);
+}
+// Beschriftung des nächsten Schritts – null, wenn gerade nicht weitergeschaltet werden kann
+function primaryLabel() {
+  if (!S || S.screen !== 'game' || !S.r) return null;
+  const r = S.r; const ph = r.phase;
+  if (ph === 'intro') return 'Frage stellen';
+  if (ph === 'question') return isQuiz() ? 'Hinweis 1 aufdecken' : 'Setzrunde 1 starten';
+  if (ph === 'hint1') return isQuiz() ? 'Hinweis 2 aufdecken' : 'Setzrunde 2 starten';
+  if (ph === 'hint2') return isQuiz() ? 'Schätzungen aufdecken' : 'Setzrunde 3 starten';
+  if (ph.startsWith('bet')) {
+    if (isChips() && !r.betDone) return null;
+    const k = Number(ph.slice(3)) + 1;
+    return k === 3 ? 'Zum Showdown' : `Hinweis ${k} aufdecken`;
+  }
+  if (ph === 'showdown') return 'Lösung aufdecken';
+  if (ph === 'result') return isLastRound() ? 'Zur Endwertung' : 'Nächste Runde';
+  return null;
+}
 function next() {
   const r = S.r;
   if (r.phase === 'result') { snap(); return newRound(); }
   if (r.phase === 'showdown') return resolveShowdown();
   if (isChips() && r.phase.startsWith('bet') && !r.betDone) { toast('Die Setzrunde ist noch nicht abgeschlossen.'); return; }
   snap();
-  const i = PHASES.indexOf(r.phase);
-  r.phase = PHASES[i + 1];
+  const list = phaseList();
+  r.phase = list[list.indexOf(r.phase) + 1];
   if (r.phase.startsWith('bet') && isChips()) startBetting(Number(r.phase.slice(3)));
   if (r.phase !== 'question') stopTimer();
   save(); renderScene();
@@ -538,6 +696,7 @@ function stopTimer() { if (timer.int) clearInterval(timer.int); timer.int = null
 
 /* ---------- Toast ---------- */
 function toast(msg) {
+  if (window.Remote && Remote.notifyCtl) Remote.notifyCtl(msg);
   const t = document.createElement('div');
   t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = msg;
   document.body.appendChild(t);
@@ -554,7 +713,20 @@ const HAS_FX = typeof FX !== 'undefined';
 function render() { if (HAS_FX) FX.capture(); renderNow(); if (HAS_FX) FX.play(); }
 function renderScene() { if (HAS_FX) FX.transition(render); else render(); }
 const fxChips = (from, to, amount) => { if (HAS_FX && amount > 0) FX.chips(from, to, amount, S && S.r ? S.r.bb : 1); };
+const UI_SCALES = [1, 1.25, 1.5, 1.75];
+function applyScale() {
+  const s = Number(getPrefs().uiScale) || 1;
+  // Nur die Schrift (rem) wird größer – Abstände und Layout bleiben stabil
+  document.documentElement.style.fontSize = s === 1 ? '' : (16 * s) + 'px';
+  document.body.classList.toggle('tv', s > 1);
+}
+function setScale(dir) {
+  const pr = getPrefs(); const cur = UI_SCALES.indexOf(Number(pr.uiScale) || 1);
+  const i = Math.max(0, Math.min(UI_SCALES.length - 1, (cur < 0 ? 0 : cur) + dir));
+  pr.uiScale = UI_SCALES[i]; store(LS_PREFS, pr); applyScale(); toast(`Bildschirmgröße ${Math.round(UI_SCALES[i] * 100)} %`); render();
+}
 function renderNow() {
+  applyScale();
   const app = $('#app');
   const prevActive = document.activeElement;
   if (!S || S.screen === 'setup') app.innerHTML = renderSetup();
@@ -609,7 +781,8 @@ function countUp() {
 function renderCatalog(pr) {
   const sel = selectedCats(pr);
   const played = new Set(getPlayed());
-  const all = questionPool(pr.builtin);
+  const all = questionPool(pr.builtin, null, selectedLevels(pr));
+  const lv = selectedLevels(pr);
   const allOn = sel.length === allCats().length;
   return `
     <section class="panel catalog">
@@ -621,6 +794,10 @@ function renderCatalog(pr) {
         </div>
       </div>
       <p class="sub small">Wähle, worum es heute gehen soll. Tippe eine Kategorie an, um sie an- oder abzuwählen.</p>
+      <div class="lvl-row" role="group" aria-label="Schwierigkeit">
+        <span class="lvl-label">Schwierigkeit</span>
+        ${LEVELS.map(([l, n]) => `<button class="lvl-btn ${lv.includes(l) ? 'on' : ''}" data-act="lvl" data-l="${l}" aria-pressed="${lv.includes(l)}"><span class="lvl-dots">${'●'.repeat(l)}${'○'.repeat(3 - l)}</span>${n} <small>${all.filter((q) => q.cat !== 'eigene' && qLevel(q) === l).length}</small></button>`).join('')}
+      </div>
       <div class="cat-grid">${allCats().map((c) => {
         const qs = all.filter((q) => q.cat === c.id);
         const fresh = qs.filter((q) => !played.has(q.id)).length;
@@ -636,7 +813,7 @@ function renderCatalog(pr) {
 }
 function renderSetup() {
   const pr = getPrefs();
-  const pool = questionPool(pr.builtin, selectedCats(pr)).length;
+  const pool = questionPool(pr.builtin, selectedCats(pr), selectedLevels(pr)).length;
   const saved = load(LS_STATE, null);
   const hasSaved = saved && saved.screen === 'game';
   const resume = hasSaved ? `
@@ -678,6 +855,9 @@ function renderSetup() {
         </button>
         <button class="mode ${pr.mode === 'chips' ? 'on' : ''}" aria-pressed="${pr.mode === 'chips'}" data-act="mode" data-mode="chips">
           <b>Mit digitalen Chips</b><span>Zusätzlich verwaltet die Seite Stacks, Einsätze und den Pot und verteilt ihn automatisch.</span>
+        </button>
+        <button class="mode ${pr.mode === 'quiz' ? 'on' : ''}" aria-pressed="${pr.mode === 'quiz'}" data-act="mode" data-mode="quiz">
+          <b>Aufwärmrunde</b><span>Ohne Poker: nur schätzen. Punkte für die Nächsten dran (3, 2, 1, Volltreffer +2). Ideal zum Reinkommen.</span>
         </button>
       </div>
     </section>
@@ -721,7 +901,7 @@ function renderSetup() {
     </section>
     ${renderCatalog(pr)}
     <section class="panel row">
-      <div class="pool"><b>${pool}</b> Fragen ausgewählt<br><small><b>${poolStats(pr.builtin, selectedCats(pr)).fresh}</b> davon noch nie gespielt${poolStats(pr.builtin, selectedCats(pr)).played ? ` · ${poolStats(pr.builtin, selectedCats(pr)).played} schon gespielt (kommen erst, wenn die neuen durch sind)` : ''}</small></div>
+      <div class="pool"><b>${pool}</b> Fragen ausgewählt<br><small><b>${poolStats(pr.builtin, selectedCats(pr), selectedLevels(pr)).fresh}</b> davon noch nie gespielt${poolStats(pr.builtin, selectedCats(pr), selectedLevels(pr)).played ? ` · ${poolStats(pr.builtin, selectedCats(pr), selectedLevels(pr)).played} schon gespielt (kommen erst, wenn die neuen durch sind)` : ''}</small></div>
       <div class="row-btns">
         ${poolStats(pr.builtin).played ? '<button class="btn ghost" data-act="reset-played">Gespielte zurücksetzen</button>' : ''}
         <button class="btn ghost" data-act="open" data-modal="questions">Fragen verwalten</button>
@@ -743,12 +923,12 @@ function renderGame() {
   // Auftritts-Animationen nur beim ersten Zeichnen einer Phase, nicht bei jedem Neuzeichnen
   const phaseKey = S.round + ':' + r.phase; const fresh = phaseKey !== lastPhaseKey; lastPhaseKey = phaseKey;
   return `
-  <div class="game ${isChips() ? 'chips' : 'mod'} phase-${r.phase.replace(/\d/, '')} ${fresh ? 'fresh' : ''}">
+  <div class="game ${isChips() ? 'chips' : isQuiz() ? 'quiz' : 'mod'} phase-${r.phase.replace(/\d/, '')} ${fresh ? 'fresh' : ''}">
     <header class="bar">
       <div class="brand">Schätzpoker</div>
       <div class="board" role="group" aria-label="Spielstand"><i class="bulbs" aria-hidden="true"></i>
         <div class="stat"><small>Runde</small><b>${roundsTxt}</b></div>
-        <div class="stat blinds ${r.levelUp && r.phase === 'intro' ? 'flash' : ''}"><small>Blinds, Stufe ${lvl}</small><b>${fmt(r.sb)}/${fmt(r.bb)}</b><em>${nextUp}</em></div>
+        ${isQuiz() ? `<div class="stat"><small>Modus</small><b>Aufwärmen</b></div>` : `<div class="stat blinds ${r.levelUp && r.phase === 'intro' ? 'flash' : ''}"><small>Blinds, Stufe ${lvl}</small><b>${fmt(r.sb)}/${fmt(r.bb)}</b><em>${nextUp}</em></div>`}
         ${isChips() ? `<div class="stat pot"><small>Pot</small><b class="pot-num" data-tween="board-pot" data-value="${pot()}" data-delay="420">${fmt(pot())}</b></div>` : ''}
       </div>
       <nav aria-label="Spielsteuerung">
@@ -765,8 +945,8 @@ function renderGame() {
       <section class="stage">${renderStage()}</section>
       <aside class="table">${renderTable()}</aside>
     </main>
-    <footer class="steps"><ol aria-label="Ablauf der Runde">${PHASES.map((ph, i) => {
-      const cur = PHASES.indexOf(r.phase);
+    <footer class="steps"><ol aria-label="Ablauf der Runde">${phaseList().map((ph, i) => {
+      const cur = phaseList().indexOf(r.phase);
       return `<li class="${i < cur ? 'done' : ''} ${i === cur ? 'cur' : ''}" ${i === cur ? 'aria-current="step"' : ''}>${PHASE_LABEL[ph]}</li>`;
     }).join('')}</ol></footer>
   </div>`;
@@ -779,7 +959,7 @@ function questionBlock(small) {
   if (ph >= PHASES.indexOf('hint2')) hints.push(['2', r.q.h2]);
   return `
     <div class="qcard slip ${small ? 'small' : ''}">
-      <div class="qlabel"><span>Frage ${S.round}</span>${catById(r.q.cat) ? `<span class="qcat" style="--cat:${esc(catById(r.q.cat).color)}">${esc(catById(r.q.cat).name)}</span>` : ''}${r.q.unit ? `<span>Antwort in <b>${esc(r.q.unit)}</b></span>` : ''}</div>
+      <div class="qlabel"><span>Frage ${S.round}</span>${catById(r.q.cat) ? `<span class="qcat" style="--cat:${esc(catById(r.q.cat).color)}">${esc(catById(r.q.cat).name)}</span>` : ''}${r.q.unit ? `<span>Antwort in <b>${esc(r.q.unit)}</b></span>` : ''}${r.q.cat !== 'eigene' ? `<span class="qlvl" title="Schwierigkeit">${LEVELS[qLevel(r.q) - 1][1]}</span>` : ''}</div>
       <h2 class="qtext">${esc(r.q.q)}</h2>
     </div>
     ${hints.length ? `<div class="hints">${hints.map(([n, t]) => `<div class="hint ${r.phase === 'hint' + n ? 'new' : ''}"><span class="hint-n">Hinweis ${n}</span><p>${esc(t)}</p></div>`).join('')}</div>` : ''}`;
@@ -816,10 +996,11 @@ function stageContent() {
           ${timer.int ? `<div class="timer-wrap"><span class="timer-dial" style="--p:${timer.left / (timer.total || timer.left || 1)}" aria-hidden="true"></span><span id="timer" class="timer ${timer.left <= 10 ? 'urgent' : ''}" role="timer" aria-label="Sekunden übrig">${timer.left}</span><button class="btn ghost sm" data-act="timer-stop">Stopp</button></div>`
             : `<button class="btn ghost" data-act="timer-start">Timer starten (${S.settings.timer || 60} s)</button>`}
           <button class="btn ghost" data-act="swap">Andere Frage</button>
+          <button class="btn ghost" data-act="open" data-modal="report">Frage melden</button>
         </div>
-        ${primary('Setzrunde 1 starten', 'data-autofocus')}`;
+        ${primary(isQuiz() ? 'Hinweis 1 aufdecken' : 'Setzrunde 1 starten', 'data-autofocus')}`;
     case 'hint1': case 'hint2':
-      return `${questionBlock(false)}${primary(`Setzrunde ${r.phase === 'hint1' ? 2 : 3} starten`, 'data-autofocus')}`;
+      return `${questionBlock(false)}${primary(isQuiz() ? (r.phase === 'hint1' ? 'Hinweis 2 aufdecken' : 'Schätzungen aufdecken') : `Setzrunde ${r.phase === 'hint1' ? 2 : 3} starten`, 'data-autofocus')}`;
     case 'bet0': case 'bet1': case 'bet2':
       return `${questionBlock(true)}${renderBetting()}`;
     case 'showdown': return renderShowdown();
@@ -841,6 +1022,12 @@ function helpBox() {
     showdown: 'Alle, die nicht gepasst haben, zeigen ihren Zettel. Wer gepasst hat, muss seinen Zettel nicht zeigen.',
     result: 'Wer am nächsten an der richtigen Antwort liegt, gewinnt den Pot – egal ob drüber oder drunter. Gleich nah = Pot wird geteilt. Wer All-in war, kann nur so viel gewinnen, wie er selbst eingesetzt hat (Side-Pot).'
   };
+  if (isQuiz()) {
+    T.question = 'Jeder schreibt <b>eine Zahl</b> auf (oder tippt sie ins Handy). Es wird nicht gesetzt – am Ende gibt es Punkte: <b>3</b> für den Nächsten dran, <b>2</b> und <b>1</b> für die Plätze danach, <b>+2</b> für einen Volltreffer.';
+    T.hint = 'Der Hinweis hilft beim Einschätzen – aber die aufgeschriebene Zahl bleibt, wie sie ist.';
+    T.showdown = 'Alle zeigen ihren Zettel.';
+    T.result = 'Punkte gibt es nach Platzierung. Gleich nah = gleiche Punkte. Gleich geht es mit der nächsten Frage weiter.';
+  }
   const key = ph === 'bet0' ? 'bet0' : ph.startsWith('bet') ? 'bet' : ph.startsWith('hint') ? 'hint' : ph;
   if (!T[key]) return '';
   return `<div class="help"><p><b class="help-k">Kurz erklärt:</b> ${T[key]}</p><button class="link" data-act="rules-at" data-tab="${key === 'result' || key === 'showdown' ? 'sidepot' : key.startsWith('bet') ? 'zuege' : 'poker'}">Mehr dazu in den Regeln</button></div>`;
@@ -897,34 +1084,41 @@ function renderBetting() {
       ${canRaise ? `
       <div class="raise">
         <div class="raise-row">
-          <label>${r.currentBet === 0 ? 'Setzen' : 'Erhöhen auf'}
-            <input id="raise-to" type="number" min="${minTo}" max="${maxTo}" step="${r.sb}" value="${minTo}"></label>
+          <label>${r.currentBet === 0 ? 'Setzen' : 'Erhöhen auf'} <small>(Gesamteinsatz dieser Setzrunde)</small>
+            <input id="raise-to" type="number" min="${minTo}" max="${maxTo}" step="${r.sb}" value="${minTo}" data-have="${h.inRound}"></label>
           <button class="btn gold" data-act="raise">${r.currentBet === 0 ? 'Setzen' : 'Erhöhen'}</button>
         </div>
+        <p class="add-note" id="raise-add">Dazulegen: <b>${fmt(minTo - h.inRound)}</b>${h.inRound ? ` <small>(hat schon ${fmt(h.inRound)} liegen)</small>` : ''}</p>
         <div class="quick">
-          <button class="chip-btn" data-act="preset" data-v="${minTo}">Min ${fmt(minTo)}</button>
-          <button class="chip-btn" data-act="preset" data-v="${half}">½ Pot ${fmt(half)}</button>
-          <button class="chip-btn" data-act="preset" data-v="${full}">Pot ${fmt(full)}</button>
-          <button class="chip-btn allin" data-act="allin">${atCap ? 'Maximum' : 'All-in'} ${fmt(maxTo)}</button>
+          <button class="chip-btn" data-act="preset" data-v="${minTo}">Min ${fmt(minTo)} <small>+${fmt(minTo - h.inRound)}</small></button>
+          <button class="chip-btn" data-act="preset" data-v="${half}">½ Pot ${fmt(half)} <small>+${fmt(half - h.inRound)}</small></button>
+          <button class="chip-btn" data-act="preset" data-v="${full}">Pot ${fmt(full)} <small>+${fmt(full - h.inRound)}</small></button>
+          <button class="chip-btn allin" data-act="allin">${atCap ? 'Maximum' : 'All-in'} ${fmt(maxTo)} <small>+${fmt(maxTo - h.inRound)}</small></button>
         </div>
       </div>` : ''}
     </div>`;
 }
 
+function updateRaiseAdd() {
+  const i = $('#raise-to'); const out = $('#raise-add'); if (!i || !out) return;
+  const v = parseNum(i.value); const have = Number(i.dataset.have) || 0;
+  out.innerHTML = isNaN(v) ? 'Dazulegen: –' : `Dazulegen: <b>${fmt(Math.max(0, v - have))}</b>${have ? ` <small>(hat schon ${fmt(have)} liegen)</small>` : ''}`;
+}
 function renderShowdown() {
   const r = S.r;
   r.contrib = r.contrib || {};
   const list = isChips() ? S.players.filter((p) => inHand(p)) : S.players.filter(inPlay);
   const val = (v) => (v == null || isNaN(v) ? '' : String(v).replace('.', ','));
-  const calc = !isChips() && r.potCalc;
+  const calc = !isChips() && !isQuiz() && r.potCalc;
   return `
     ${questionBlock(true)}
     <div class="showdown">
       <div class="bet-title">Showdown: Schätzungen aufdecken</div>
       <p class="sub">${isChips()
         ? 'Tragt die Schätzungen aller Spieler ein, die noch dabei sind.'
+        : isQuiz() ? 'Alle decken auf! Tragt die Schätzungen ein – Handy-Schätzungen stehen schon drin.'
         : 'Schätzungen eintragen, dann zeigt die Seite, wer am nächsten dran war. <b>Wer gepasst hat: Feld leer lassen.</b>'}</p>
-      ${!isChips() ? `
+      ${!isChips() && !isQuiz() ? `
         <button class="btn ${calc ? 'gold' : 'ghost'} sm potcalc-toggle" data-act="potcalc">${calc ? '✓ Pot-Rechner an' : 'Jemand ist All-in? Pot-Rechner einschalten'}</button>
         ${calc ? '<p class="sub small">Tragt bei <b>jedem</b>, der in dieser Runde Chips in den Pot gelegt hat, ein, wie viel es <b>insgesamt</b> war (inkl. Blinds) – auch bei denen, die gepasst haben. Die Seite rechnet Haupt- und Side-Pots aus.</p>' : ''}` : ''}
       <div class="est-list ${calc ? 'with-bet' : ''}">
@@ -956,7 +1150,7 @@ function renderResult() {
   const bestNames = rank.filter((x) => Math.abs(x.dist - bestDist) < 1e-9).map((x) => esc(byId(x.id).name));
   const dealer = esc(P(S.dealer).name);
   let modLine = '';
-  if (!isChips()) {
+  if (!isChips() && !isQuiz()) {
     if (res.modPot) modLine = `${potsHtml(res)}<p class="sub"><b>${dealer}</b> (Dealer) teilt den Pot so auf.</p>`;
     else if (rank.length) modLine = `<p class="sub">Der Pot geht an <b>${bestNames.join(' &amp; ')}</b>${bestNames.length > 1 ? ' – wird geteilt' : ''}. <b>${dealer}</b> (Dealer) schiebt ihn rüber.<br><small>War jemand All-in? Dann mit ↶ zurück und den Pot-Rechner nutzen.</small></p>`;
   }
@@ -972,12 +1166,13 @@ function renderResult() {
         </div>
       </div>
       ${q.info ? `<p class="info">${esc(q.info)}</p>` : ''}
+      <button class="link report-link" data-act="open" data-modal="report">Antwort falsch oder Frage doof? Melden</button>
       ${r.foldWin ? `<div class="foldwin"><b>${esc(byId(r.foldWin.id).name)}</b> gewinnt <b>${fmt(r.foldWin.amount)}</b> – alle anderen haben gepasst.</div>` : ''}
       ${rank.length ? `<ol class="ranking">${rank.map((x, i) => `
           <li class="${Math.abs(x.dist - bestDist) < 1e-9 ? 'best' : ''}" style="--i:${i}">
             <span class="n">${esc(byId(x.id).name)}</span>
             <span class="e">${fmtYear(q, x.est)}</span>
-            <span class="d">${x.dist === 0 ? 'exakt!' : '± ' + fmt(x.dist)}</span>
+            <span class="d">${x.dist === 0 ? 'exakt!' : '± ' + fmt(x.dist)}${res.points ? ` · <b class="pts">+${res.points[x.id] || 0}</b>` : ''}</span>
           </li>`).join('')}</ol>` : ''}
       ${isChips() && !r.foldWin && res.pots.length ? potsHtml(res) : ''}
       ${modLine}
@@ -1006,7 +1201,7 @@ function renderTable() {
   };
   const rows = S.players.map((p, i) => {
     const h = r.hand[p.id];
-    const marks = [i === r.sbIdx ? '<i class="m sb" title="Small Blind">SB</i>' : '', i === r.bbIdx ? '<i class="m bb" title="Big Blind">BB</i>' : ''].join('');
+    const marks = isQuiz() ? '' : [i === r.sbIdx ? '<i class="m sb" title="Small Blind">SB</i>' : '', i === r.bbIdx ? '<i class="m bb" title="Big Blind">BB</i>' : ''].join('');
     let status = '';
     if (p.out) status = 'raus';
     else if (h && h.folded) status = 'gepasst';
@@ -1017,6 +1212,7 @@ function renderTable() {
       <li class="seat-spot ${p.out ? 'out' : ''} ${h && h.folded ? 'folded' : ''} ${turn ? 'turn' : ''}" style="${at(i, 1)}" data-pid="${p.id}" ${turn ? 'aria-current="true"' : ''}>
         <span class="seat-anchor" aria-hidden="true"></span>
         <div class="pn"><span class="nm">${esc(p.name)}</span>${marks}${window.Remote && Remote.isLinked(p.id) ? `<i class="m ph" title="Handy verbunden" aria-label="Handy verbunden">${ICON.phone}</i>` : ''}${estMark(p)}</div>
+        ${isQuiz() ? `<div class="pv"><span class="stack">${p.score || 0} P</span></div>` : ''}
         ${isChips() && !p.out ? `<div class="pv"><span class="stack" data-tween="stack-${p.id}" data-value="${p.stack}" data-delay="${r.result ? 2600 : 0}">${fmt(p.stack)}</span></div>` : ''}
         ${status ? `<div class="st">${status}</div>` : ''}
         ${i === S.dealer ? '<span class="sr">Dealer</span>' : ''}
@@ -1031,6 +1227,7 @@ function renderTable() {
         <small>Pot</small><b data-tween="felt-pot" data-value="${potNow}" data-delay="420">${fmt(potNow)}</b>
         ${r.currentBet && !r.result ? `<span>Einsatz ${fmt(r.currentBet)}</span>` : '<span>&nbsp;</span>'}
       </div>`
+    : isQuiz() ? `<div class="felt-center mod"><small>Aufwärmrunde</small><span>Punkte: 3 · 2 · 1, Volltreffer +2</span></div>`
     : `<div class="felt-center mod"><small>Sitzordnung</small><span>im Uhrzeigersinn</span></div>`;
   const turnIdx = isChips() && r.phase.startsWith('bet') && !r.betDone ? r.toAct : -1;
   return `
@@ -1038,24 +1235,30 @@ function renderTable() {
     <div class="felt ${n > 6 ? 'many' : ''}">
       ${center}
       ${turnIdx >= 0 ? `<i class="turn-ring" data-flip="turn" style="${at(turnIdx, 1)}" aria-hidden="true"></i>` : ''}
-      <i class="puck" data-flip="dealer" style="${at(S.dealer, .7, .78, 360 / n / 4)}" title="Dealer-Button" aria-hidden="true">D</i>
+      ${isQuiz() ? '' : `<i class="puck" data-flip="dealer" style="${at(S.dealer, .7, .78, 360 / n / 4)}" title="Dealer-Button" aria-hidden="true">D</i>`}
       <ul class="seats">${rows}</ul>
     </div>`;
 }
 
 /* ---------- Endbildschirm ---------- */
 function renderEnd() {
-  const list = S.players.slice().sort((a, b) => b.stack - a.stack);
+  const list = S.players.slice().sort((a, b) => (isQuiz() ? (b.score || 0) - (a.score || 0) : b.stack - a.stack));
+  const awards = computeAwards();
   return `
     <div class="end">
       <h1>Spielende</h1>
-      ${isChips() ? `
+      ${isChips() || isQuiz() ? `
         <div class="winner">${esc(list[0].name)}</div>
-        <p class="sub">gewinnt mit <b>${fmt(list[0].stack)}</b> Chips</p>
-        <ol class="ranking final">${list.map((p) => `<li><span class="n">${esc(p.name)}</span><span class="e">${fmt(p.stack)}</span></li>`).join('')}</ol>`
+        <p class="sub">gewinnt mit <b>${isQuiz() ? `${list[0].score || 0} Punkten` : `${fmt(list[0].stack)} Chips`}</b></p>
+        <ol class="ranking final">${list.map((p) => `<li><span class="n">${esc(p.name)}</span><span class="e">${isQuiz() ? `${p.score || 0} P` : fmt(p.stack)}</span></li>`).join('')}</ol>`
         : `<p class="sub">${S.round} ${S.round === 1 ? 'Runde' : 'Runden'} gespielt. Zählt eure Chips – wer hat am meisten?</p>`}
+      ${awards.length ? `<section class="awards"><h2>Die Preise des Abends</h2><div class="award-grid">${awards.map((w, i) => `
+        <div class="award" style="--i:${i}"><svg viewBox="0 0 24 24" aria-hidden="true">${AWARD_ICON[w.icon] || ''}</svg>
+          <small>${esc(w.title)}</small><b>${esc(w.who)}</b><span>${esc(w.why)}</span></div>`).join('')}</div></section>` : ''}
+      ${historyChart()}
       <div class="row-btns center">
         <button class="btn ghost" data-act="undo" ${history.length ? '' : 'disabled'}>Letzten Schritt zurück</button>
+        ${isQuiz() ? '<button class="btn ghost" data-act="to-poker">Jetzt mit Poker weiterspielen</button>' : ''}
         <button class="btn gold big" data-act="new-game">Neues Spiel</button>
       </div>
     </div>`;
@@ -1066,11 +1269,15 @@ function renderModal() {
   let body = '';
   if (modal === 'rules') body = renderRules();
   else if (modal === 'voice') body = renderVoiceModal();
+  else if (modal === 'report') body = renderReportModal();
   else if (modal === 'menu') body = `
     <h2>Menü</h2>
     <div class="menu-list">
       <button class="btn ghost" data-act="open" data-modal="voice">Stimme &amp; Tempo</button>
-      <button class="btn ghost" data-act="help-toggle">Anfänger-Hilfe: ${S && S.settings.help ? 'an' : 'aus'}</button>
+      <div class="scale-row"><span>Bildschirmgröße (für den Fernseher)</span>
+        <div class="row-btns">${UI_SCALES.map((s) => `<button class="btn ${Number(getPrefs().uiScale || 1) === s ? 'gold' : 'ghost'} sm" data-act="scale" data-s="${s}">${Math.round(s * 100)} %</button>`).join('')}</div>
+        <small>Auch mit den Tasten <kbd>+</kbd> und <kbd>−</kbd>.</small></div>
+      <button class="btn ghost" data-act="help-toggle">Anfänger-Hilfe: ${S && S.settings.help ? 'an' : 'aus'} <small>(am Fernseher am besten aus)</small></button>
       <button class="btn ghost" data-act="skip-round">Runde abbrechen &amp; neue Frage</button>
       <button class="btn ghost" data-act="end-game">Spiel jetzt beenden</button>
       <button class="btn red" data-act="to-setup">Zurück zum Start (Spiel bleibt gespeichert)</button>
@@ -1116,7 +1323,7 @@ function renderRules() {
         <div><b>Checken</b><p>Nichts setzen und weitergeben. Geht nur, wenn in dieser Setzrunde noch niemand gesetzt hat (bzw. als Big Blind, wenn alle nur mitgegangen sind).</p></div>
         <div><b>Setzen (Bet)</b><p>Den ersten Einsatz einer Setzrunde machen. Mindestens 1 Big Blind.</p></div>
         <div><b>Mitgehen (Call)</b><p>So viel nachlegen, dass du genauso viel drin hast wie der höchste Einsatz.</p></div>
-        <div><b>Erhöhen (Raise)</b><p>Mehr setzen als der aktuelle Einsatz. Die Erhöhung muss mindestens so groß sein wie die letzte Erhöhung (am Anfang: 1 Big Blind). Beispiel: Einsatz 100 → mindestens auf 200 erhöhen. Jemand erhöht von 100 auf 300 → nächste Erhöhung mindestens auf 500.</p></div>
+        <div><b>Erhöhen (Raise)</b><p>Mehr setzen als der aktuelle Einsatz. Die Erhöhung muss mindestens so groß sein wie die letzte Erhöhung (am Anfang: 1 Big Blind). Beispiel: Einsatz 100 → mindestens auf 200 erhöhen. Jemand erhöht von 100 auf 300 → nächste Erhöhung mindestens auf 500.<br><b>Wichtig:</b> „Erhöhen auf 500“ meint deinen <b>Gesamteinsatz</b> in dieser Setzrunde. Hast du schon 100 vor dir liegen, legst du nur noch <b>400 dazu</b>. Die Seite zeigt den Betrag zum Dazulegen immer mit an.</p></div>
         <div><b>Passen (Fold)</b><p>Aussteigen. Was du in dieser Runde schon gesetzt hast, bleibt im Pot. Dein Zettel zählt nicht mehr.</p></div>
         <div><b>All-in</b><p>Alle deine Chips setzen. Du bleibst bis zum Ende im Spiel, kannst aber nur so viel gewinnen, wie du selbst eingesetzt hast (siehe Side-Pots).</p></div>
       </div>
@@ -1255,6 +1462,25 @@ function renderPlayersModal() {
     </div>`;
 }
 
+function renderReportModal() {
+  if (!S || !S.r) return '';
+  const inResult = S.r.phase === 'result';
+  const reasons = ['Antwort ist falsch', 'Frage ist unklar', 'Zu schwer', 'Zu leicht / kennt jeder', 'Langweilig', 'Gab es schon (doppelt)'];
+  return `
+    <h2>Frage melden</h2>
+    <p class="sub">„${esc(S.r.q.q)}“</p>
+    <p class="sub small">Gemeldete Fragen kommen auf diesem Gerät nie wieder. ${inResult ? '' : 'Danach kommt sofort eine andere Frage.'} Die Liste findest du unter „Fragen verwalten“.</p>
+    <div class="report-grid">${reasons.map((x) => `<button class="btn ghost" data-act="report" data-reason="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
+}
+function renderBlockedList() {
+  const list = getBlocked();
+  if (!list.length) return '<p class="sub small">Noch keine Fragen gemeldet.</p>';
+  return `<div class="qlist">${list.map((b) => `
+      <div class="qitem"><div><b>${esc(b.q)}</b><span>${esc(b.reason)} · Antwort: ${fmt(b.a)} ${esc(b.unit)}</span></div>
+      <button class="btn ghost sm" data-act="unblock" data-id="${esc(b.id)}">Zurückholen</button></div>`).join('')}</div>
+    <div class="row-btns"><button class="btn ghost" data-act="copy-blocked">Liste kopieren</button></div>
+    <p class="sub small">Tipp: Kopiere die Liste und schick sie Claude – dann werden die Fragen korrigiert oder ersetzt.</p>`;
+}
 function renderQuestionsModal() {
   const custom = getCustom();
   return `
@@ -1275,7 +1501,9 @@ function renderQuestionsModal() {
     <div class="row-btns">
       <button class="btn ghost" data-act="export-q">Exportieren (JSON)</button>
       <label class="btn ghost file">Importieren<input type="file" accept=".json,application/json" data-import></label>
-    </div>`;
+    </div>
+    <h3>Gemeldete Fragen (${getBlocked().length})</h3>
+    ${renderBlockedList()}`;
 }
 
 /* =========================================================
@@ -1296,11 +1524,11 @@ document.addEventListener('click', (e) => {
       const schedule = parseSchedule(pr.schedule);
       if (names.length < 2) return toast('Mindestens 2 Spieler.');
       if (!schedule.length) return toast('Blind-Stufen ungültig. Format: 25/50, 50/100, …');
-      if (!questionPool(pr.builtin, selectedCats(pr)).length) return toast('Keine Fragen ausgewählt – wähle mindestens eine Kategorie.');
+      if (!questionPool(pr.builtin, selectedCats(pr), selectedLevels(pr)).length) return toast('Keine Fragen ausgewählt – wähle mindestens eine Kategorie und einen Schwierigkeitsgrad.');
       startGame({
         mode: pr.mode, names, startStack: Math.max(1, Number(pr.startStack) || 1000), schedule,
         levelEvery: Math.max(1, Number(pr.levelEvery) || 3), rounds: Math.max(0, Number(pr.rounds) || 0),
-        timer: Math.max(0, Number(pr.timer) || 0), tts: !!pr.tts, help: pr.help !== false, remote: pr.remote !== false, builtin: !!pr.builtin, cats: selectedCats(pr), cap: Math.max(0, Number(pr.cap) || 0), rebuyUntil: Math.max(0, Number(pr.rebuyUntil) || 0)
+        timer: Math.max(0, Number(pr.timer) || 0), tts: !!pr.tts, help: pr.help !== false, remote: pr.remote !== false, builtin: !!pr.builtin, cats: selectedCats(pr), levels: selectedLevels(pr), cap: Math.max(0, Number(pr.cap) || 0), rebuyUntil: Math.max(0, Number(pr.rebuyUntil) || 0)
       });
       break;
     }
@@ -1319,7 +1547,7 @@ document.addEventListener('click', (e) => {
       act('raise', Math.min(v, maxTo));
       break;
     }
-    case 'preset': $('#raise-to').value = el.dataset.v; break;
+    case 'preset': $('#raise-to').value = el.dataset.v; updateRaiseAdd(); break;
     case 'swap': swapQuestion(); break;
     case 'cat': {
       const ids = allCats().map((c) => c.id);
@@ -1329,6 +1557,27 @@ document.addEventListener('click', (e) => {
       pr.cats = sel.length === ids.length ? null : sel;
       store(LS_PREFS, pr); render(); break;
     }
+    case 'lvl': {
+      const l = Number(el.dataset.l); let lv = selectedLevels(pr);
+      lv = lv.includes(l) ? lv.filter((x) => x !== l) : lv.concat(l).sort();
+      pr.levels = lv; store(LS_PREFS, pr); render(); break;
+    }
+    case 'report': {
+      if (!S || !S.r) break;
+      blockQuestion(S.r.q, el.dataset.reason);
+      modal = null;
+      toast('Danke – die Frage kommt nicht wieder.');
+      if (S.r.phase === 'question' || S.r.phase === 'intro') swapQuestion(); else render();
+      break;
+    }
+    case 'unblock': unblockQuestion(el.dataset.id); render(); break;
+    case 'copy-blocked': {
+      const txt = getBlocked().map((b) => `${b.id} | ${b.reason} | ${b.q} | Antwort: ${b.a} ${b.unit}`).join('\n');
+      if (navigator.clipboard) navigator.clipboard.writeText(txt).then(() => toast('Liste kopiert.'), () => toast('Kopieren nicht möglich.'));
+      break;
+    }
+    case 'to-poker': { pr.mode = 'chips'; pr.players = S.players.map((p) => p.name); store(LS_PREFS, pr); localStorage.removeItem(LS_STATE); if (window.Remote) Remote.destroy(); S = null; history = []; render(); break; }
+    case 'scale': { pr.uiScale = Number(el.dataset.s); store(LS_PREFS, pr); render(); break; }
     case 'cats-all': pr.cats = null; store(LS_PREFS, pr); render(); break;
     case 'cats-none': pr.cats = []; store(LS_PREFS, pr); render(); break;
     case 'reset-played': store(LS_PLAYED, []); toast('Alle Fragen gelten wieder als neu.'); render(); break;
@@ -1377,6 +1626,7 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('input', (e) => {
   const t = e.target;
+  if (t.id === 'raise-to') updateRaiseAdd();
   if (t.dataset.chip != null) {
     const pr = getPrefs(); const x = pr.chips[Number(t.dataset.chip)]; const f = t.dataset.field;
     x[f] = f === 'c' ? t.value : Math.max(0, Math.floor(Number(t.value) || 0));
@@ -1428,6 +1678,9 @@ document.addEventListener('submit', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && modal) { modal = null; render(); return; }
+  const typingNow = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '');
+  if (!typingNow && !e.ctrlKey && !e.metaKey && (e.key === '+' || e.key === '=')) { e.preventDefault(); setScale(1); return; }
+  if (!typingNow && !e.ctrlKey && !e.metaKey && (e.key === '-' || e.key === '_')) { e.preventDefault(); setScale(-1); return; }
   if (e.key === 'Tab' && modal) {
     const f = [...document.querySelectorAll('.modal button:not(:disabled), .modal input, .modal select, .modal [href]')].filter((x) => x.offsetParent !== null);
     if (f.length) {
