@@ -88,9 +88,22 @@ function store(key, val) { try { localStorage.setItem(key, JSON.stringify(val));
 
 function getPrefs() { return JSON.parse(JSON.stringify(Object.assign({}, DEFAULT_PREFS, load(LS_PREFS, {})))); }
 function getCustom() { return load(LS_CUSTOM, []); }
-function questionPool(builtin) {
-  const custom = getCustom();
-  return (builtin ? (window.BUILTIN_QUESTIONS || []) : []).concat(custom);
+function allCats() {
+  const cats = (window.QUESTION_CATEGORIES || []).slice();
+  if (getCustom().length) cats.push({ id: 'eigene', name: 'Eigene Fragen', desc: 'Selbst hinzugefügt', color: '#9a8f8a', pack: 'basis' });
+  return cats;
+}
+function catById(id) { return allCats().find((c) => c.id === id) || null; }
+// Ausgewählte Kategorien (leer/nicht gesetzt = alle)
+function selectedCats(pr) {
+  const all = allCats().map((c) => c.id);
+  if (!pr || !Array.isArray(pr.cats)) return all;
+  return pr.cats.filter((id) => all.includes(id));
+}
+function questionPool(builtin, cats) {
+  const custom = getCustom().map((q) => ({ ...q, cat: 'eigene' }));
+  const pool = (builtin ? (window.BUILTIN_QUESTIONS || []) : []).concat(custom);
+  return cats ? pool.filter((q) => cats.includes(q.cat)) : pool;
 }
 /* ---------- Gespielte Fragen merken (über Spiele hinweg) ---------- */
 function getPlayed() {
@@ -114,8 +127,8 @@ function buildDeck(pool) {
   const old = pool.filter((q) => played.has(q.id));
   return shuffle(fresh).concat(shuffle(old));
 }
-function poolStats(builtin) {
-  const pool = questionPool(builtin); const played = new Set(getPlayed());
+function poolStats(builtin, cats) {
+  const pool = questionPool(builtin, cats); const played = new Set(getPlayed());
   const fresh = pool.filter((q) => !played.has(q.id)).length;
   return { total: pool.length, fresh, played: pool.length - fresh };
 }
@@ -214,7 +227,7 @@ function levelFor(round) { return Math.min(Math.floor((round - 1) / S.settings.l
 
 /* ---------- Spielstart ---------- */
 function startGame(cfg) {
-  const pool = questionPool(cfg.builtin);
+  const pool = questionPool(cfg.builtin, cfg.cats);
   S = {
     screen: 'game',
     settings: {
@@ -573,9 +586,37 @@ function countUp() {
 }
 
 /* ---------- Setup ---------- */
+function renderCatalog(pr) {
+  const sel = selectedCats(pr);
+  const played = new Set(getPlayed());
+  const all = questionPool(pr.builtin);
+  const allOn = sel.length === allCats().length;
+  return `
+    <section class="panel catalog">
+      <div class="cat-head">
+        <h2>Fragenkatalog</h2>
+        <div class="row-btns">
+          <button class="btn ghost sm" data-act="cats-all" ${allOn ? 'disabled' : ''}>Alle</button>
+          <button class="btn ghost sm" data-act="cats-none">Keine</button>
+        </div>
+      </div>
+      <p class="sub small">Wähle, worum es heute gehen soll. Tippe eine Kategorie an, um sie an- oder abzuwählen.</p>
+      <div class="cat-grid">${allCats().map((c) => {
+        const qs = all.filter((q) => q.cat === c.id);
+        const fresh = qs.filter((q) => !played.has(q.id)).length;
+        const on = sel.includes(c.id);
+        return `<button class="cat-tile ${on ? 'on' : ''}" data-act="cat" data-id="${esc(c.id)}" style="--cat:${esc(c.color)}" aria-pressed="${on}">
+          <span class="cat-check" aria-hidden="true"></span>
+          <span class="cat-name">${esc(c.name)}</span>
+          <span class="cat-desc">${esc(c.desc)}</span>
+          <span class="cat-count"><b>${qs.length}</b> Fragen${fresh < qs.length ? ` · ${fresh} neu` : ''}</span>
+        </button>`;
+      }).join('')}</div>
+    </section>`;
+}
 function renderSetup() {
   const pr = getPrefs();
-  const pool = questionPool(pr.builtin).length;
+  const pool = questionPool(pr.builtin, selectedCats(pr)).length;
   const saved = load(LS_STATE, null);
   const hasSaved = saved && saved.screen === 'game';
   const resume = hasSaved ? `
@@ -654,8 +695,9 @@ function renderSetup() {
         </div>`).join('')}</div>
       <div id="chip-plan">${chipTable(Number(pr.startStack) || 0, pr.players.length, pr.chips, parseSchedule(pr.schedule))}</div>
     </section>
+    ${renderCatalog(pr)}
     <section class="panel row">
-      <div class="pool"><b>${pool}</b> Fragen im Topf, davon <b>${getCustom().length}</b> eigene<br><small><b>${poolStats(pr.builtin).fresh}</b> davon noch nie gespielt${poolStats(pr.builtin).played ? ` · ${poolStats(pr.builtin).played} schon gespielt (kommen erst, wenn die neuen durch sind)` : ''}</small></div>
+      <div class="pool"><b>${pool}</b> Fragen ausgewählt<br><small><b>${poolStats(pr.builtin, selectedCats(pr)).fresh}</b> davon noch nie gespielt${poolStats(pr.builtin, selectedCats(pr)).played ? ` · ${poolStats(pr.builtin, selectedCats(pr)).played} schon gespielt (kommen erst, wenn die neuen durch sind)` : ''}</small></div>
       <div class="row-btns">
         ${poolStats(pr.builtin).played ? '<button class="btn ghost" data-act="reset-played">Gespielte zurücksetzen</button>' : ''}
         <button class="btn ghost" data-act="open" data-modal="questions">Fragen verwalten</button>
@@ -713,7 +755,7 @@ function questionBlock(small) {
   if (ph >= PHASES.indexOf('hint2')) hints.push(['2', r.q.h2]);
   return `
     <div class="qcard slip ${small ? 'small' : ''}">
-      <div class="qlabel"><span>Frage ${S.round}</span>${r.q.unit ? `<span>Antwort in <b>${esc(r.q.unit)}</b></span>` : ''}</div>
+      <div class="qlabel"><span>Frage ${S.round}</span>${catById(r.q.cat) ? `<span class="qcat" style="--cat:${esc(catById(r.q.cat).color)}">${esc(catById(r.q.cat).name)}</span>` : ''}${r.q.unit ? `<span>Antwort in <b>${esc(r.q.unit)}</b></span>` : ''}</div>
       <h2 class="qtext">${esc(r.q.q)}</h2>
     </div>
     ${hints.length ? `<div class="hints">${hints.map(([n, t]) => `<div class="hint ${r.phase === 'hint' + n ? 'new' : ''}"><span class="hint-n">Hinweis ${n}</span><p>${esc(t)}</p></div>`).join('')}</div>` : ''}`;
@@ -1225,11 +1267,11 @@ document.addEventListener('click', (e) => {
       const schedule = parseSchedule(pr.schedule);
       if (names.length < 2) return toast('Mindestens 2 Spieler.');
       if (!schedule.length) return toast('Blind-Stufen ungültig. Format: 25/50, 50/100, …');
-      if (!questionPool(pr.builtin).length) return toast('Keine Fragen im Topf.');
+      if (!questionPool(pr.builtin, selectedCats(pr)).length) return toast('Keine Fragen ausgewählt – wähle mindestens eine Kategorie.');
       startGame({
         mode: pr.mode, names, startStack: Math.max(1, Number(pr.startStack) || 1000), schedule,
         levelEvery: Math.max(1, Number(pr.levelEvery) || 3), rounds: Math.max(0, Number(pr.rounds) || 0),
-        timer: Math.max(0, Number(pr.timer) || 0), tts: !!pr.tts, help: pr.help !== false, remote: pr.remote !== false, builtin: !!pr.builtin
+        timer: Math.max(0, Number(pr.timer) || 0), tts: !!pr.tts, help: pr.help !== false, remote: pr.remote !== false, builtin: !!pr.builtin, cats: selectedCats(pr)
       });
       break;
     }
@@ -1250,6 +1292,16 @@ document.addEventListener('click', (e) => {
     }
     case 'preset': $('#raise-to').value = el.dataset.v; break;
     case 'swap': swapQuestion(); break;
+    case 'cat': {
+      const ids = allCats().map((c) => c.id);
+      let sel = selectedCats(pr).slice();
+      const id = el.dataset.id;
+      sel = sel.includes(id) ? sel.filter((x) => x !== id) : sel.concat(id);
+      pr.cats = sel.length === ids.length ? null : sel;
+      store(LS_PREFS, pr); render(); break;
+    }
+    case 'cats-all': pr.cats = null; store(LS_PREFS, pr); render(); break;
+    case 'cats-none': pr.cats = []; store(LS_PREFS, pr); render(); break;
     case 'reset-played': store(LS_PLAYED, []); toast('Alle Fragen gelten wieder als neu.'); render(); break;
     case 'help-toggle': S.settings.help = !S.settings.help; save(); render(); break;
     case 'rules-at': rulesTab = el.dataset.tab; modal = 'rules'; render(); break;

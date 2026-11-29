@@ -196,7 +196,7 @@
   function questionCard(pi) {
     const q = st.q; if (!q) return '';
     return `<div class="qcard slip">
-      <div class="qlabel"><span>Frage ${st.round}</span>${q.unit ? `<span>Antwort in <b>${esc(q.unit)}</b></span>` : ''}</div>
+      <div class="qlabel"><span>Frage ${st.round}</span>${q.cat ? `<span class="qcat" style="--cat:${esc(q.catColor)}">${esc(q.cat)}</span>` : ''}${q.unit ? `<span>Antwort in <b>${esc(q.unit)}</b></span>` : ''}</div>
       <h2 class="qtext">${esc(q.q)}</h2>
     </div>
     ${q.h1 ? `<div class="hint"><span class="hint-n">Hinweis 1</span><p>${esc(q.h1)}</p></div>` : ''}

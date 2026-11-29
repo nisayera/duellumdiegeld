@@ -181,7 +181,7 @@ window.Remote = (() => {
       };
     });
     const q = pi >= 1 ? {
-      q: r.q.q, unit: r.q.unit || '',
+      q: r.q.q, unit: r.q.unit || '', cat: catById(r.q.cat) ? catById(r.q.cat).name : '', catColor: catById(r.q.cat) ? catById(r.q.cat).color : '',
       h1: pi >= PHASES.indexOf('hint1') ? r.q.h1 : null,
       h2: pi >= PHASES.indexOf('hint2') ? r.q.h2 : null,
       a: ph === 'result' ? r.q.a : null,
