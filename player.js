@@ -259,7 +259,8 @@
         </div>
         <button class="btn gold big full" data-act="a-raise">${t.currentBet === 0 ? 'Setzen' : 'Erhöhen auf'} <span id="raise-lbl">${fmt(raiseVal)}</span></button>
       </div>` : ''}
-      <button class="btn ghost full allin-btn" data-act="a-allin">All-in (${fmt(t.maxTo)})</button>
+      <button class="btn ghost full allin-btn" data-act="a-allin">${t.atCap ? 'Maximum' : 'All-in'} (${fmt(t.maxTo)})</button>
+      ${st.cap ? `<p class="sub small">Höchsteinsatz pro Frage: <b>${fmt(st.cap)}</b></p>` : ''}
     </div>`;
   }
 

@@ -146,14 +146,14 @@ window.Remote = (() => {
     const p = P(r.toAct);
     if (p.id !== entry.pid) return send(entry, { t: 'error', msg: 'Du bist gerade nicht dran.' });
     const h = H(p);
-    const maxTo = h.inRound + p.stack;
+    const maxTo = maxToFor(p);
     const minTo = Math.min(r.currentBet === 0 ? r.bb : r.currentBet + r.minRaise, maxTo);
     const toCall = Math.max(0, r.currentBet - h.inRound);
     const wasOpen = r.currentBet === 0;
     let msg = '';
     if (d.a === 'fold') { act('fold'); msg = `${p.name} passt`; }
     else if (d.a === 'call') { act('call'); msg = toCall > 0 ? `${p.name} geht mit (${fmt(Math.min(toCall, p.stack))})` : `${p.name} checkt`; }
-    else if (d.a === 'allin') { act('raise', maxTo); msg = `${p.name} geht All-in (${fmt(maxTo)})`; }
+    else if (d.a === 'allin') { act('raise', maxTo); msg = maxTo < h.inRound + p.stack ? `${p.name} geht aufs Maximum (${fmt(maxTo)})` : `${p.name} geht All-in (${fmt(maxTo)})`; }
     else if (d.a === 'raise') {
       const v = Math.floor(Number(d.v));
       if (!(v >= minTo)) return send(entry, { t: 'error', msg: `Mindestens ${fmt(minTo)}.` });
@@ -194,9 +194,9 @@ window.Remote = (() => {
       me = { id: pid, est: e != null && !isNaN(e) ? e : null, turn: null };
       if (chips && h && r.toAct >= 0 && P(r.toAct).id === pid && ph.startsWith('bet') && !r.betDone) {
         const toCall = Math.min(Math.max(0, r.currentBet - h.inRound), p.stack);
-        const maxTo = h.inRound + p.stack;
+        const maxTo = maxToFor(p);
         const minTo = Math.min(r.currentBet === 0 ? r.bb : r.currentBet + r.minRaise, maxTo);
-        me.turn = { toCall, maxTo, minTo, canRaise: maxTo > r.currentBet && p.stack > toCall, currentBet: r.currentBet, inRound: h.inRound, pot: pot(), step: r.sb };
+        me.turn = { toCall, maxTo, minTo, canRaise: maxTo > r.currentBet && maxTo - h.inRound > toCall, atCap: maxTo < h.inRound + p.stack, currentBet: r.currentBet, inRound: h.inRound, pot: pot(), step: r.sb };
       }
     }
     const result = ph === 'result' && r.result ? { ranking: r.result.ranking, pots: r.result.pots || [], foldWin: r.foldWin || null } : null;
@@ -204,7 +204,7 @@ window.Remote = (() => {
       ...base, screen: S.screen, mode: S.settings.mode, round: S.round, rounds: S.settings.rounds,
       sb: r.sb, bb: r.bb, levelUp: r.levelUp, phase: ph,
       toAct: chips && r.toAct >= 0 && ph.startsWith('bet') && !r.betDone ? P(r.toAct).id : null,
-      betDone: !!r.betDone, currentBet: r.currentBet, pot: chips ? pot() : 0,
+      betDone: !!r.betDone, currentBet: r.currentBet, pot: chips ? pot() : 0, cap: Number(S.settings.cap) > 0 ? Number(S.settings.cap) * r.bb : 0,
       players, q, me, result
     };
   }

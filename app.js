@@ -26,6 +26,8 @@ const DEFAULT_PREFS = {
   ],
   schedule: '25/50, 50/100, 75/150, 100/200, 150/300, 200/400, 300/600, 400/800, 500/1000, 750/1500, 1000/2000',
   levelEvery: 3,
+  cap: 10,
+  rebuyUntil: 0,
   rounds: 0,
   timer: 60,
   tts: false,
@@ -220,7 +222,15 @@ function seatNext(idx, pred) {
 }
 const inPlay = (p) => !p.out;
 function inHand(p) { const h = S.r.hand[p.id]; return !!h && !h.folded; }
-function canAct(p) { const h = S.r.hand[p.id]; return !!h && !h.folded && !h.allIn; }
+function canAct(p) { const h = S.r.hand[p.id]; return !!h && !h.folded && !h.allIn && !(h.total >= capAmount()); }
+/* ---------- Einsatzlimit pro Frage ---------- */
+// Höchsteinsatz pro Frage = cap × Big Blind (0 = unbegrenzt / No-Limit)
+function capAmount() { const c = Number(S && S.settings.cap) || 0; return c > 0 && S.r ? c * S.r.bb : Infinity; }
+function maxToFor(p) { const h = H(p); return h.inRound + Math.min(p.stack, Math.max(0, capAmount() - h.total)); }
+function capInfo() {
+  const c = Number(S.settings.cap) || 0;
+  return c > 0 ? `Höchsteinsatz pro Frage: <b>${fmt(c * S.r.bb)}</b> (${c} Big Blinds)` : '';
+}
 function potTotal() { return Object.values(S.r.hand).reduce((s, h) => s + h.total, 0); }
 function pot() { return S.r.result ? 0 : potTotal(); }
 function levelFor(round) { return Math.min(Math.floor((round - 1) / S.settings.levelEvery), S.settings.schedule.length - 1); }
@@ -232,7 +242,7 @@ function startGame(cfg) {
     screen: 'game',
     settings: {
       mode: cfg.mode, startStack: cfg.startStack, schedule: cfg.schedule, levelEvery: cfg.levelEvery,
-      rounds: cfg.rounds, timer: cfg.timer, tts: cfg.tts, help: cfg.help, remote: cfg.remote
+      rounds: cfg.rounds, timer: cfg.timer, tts: cfg.tts, help: cfg.help, remote: cfg.remote, cap: cfg.cap, rebuyUntil: cfg.rebuyUntil
     },
     players: cfg.names.map((n, i) => ({ id: 'p' + i, name: n, stack: cfg.mode === 'chips' ? cfg.startStack : 0, out: false })),
     nextId: cfg.names.length,
@@ -249,7 +259,17 @@ function startGame(cfg) {
 function newRound() {
   stopTimer();
   if (isChips()) {
-    S.players.forEach((p) => { if (p.stack <= 0) p.out = true; });
+    S.players.forEach((p) => {
+      if (p.stack > 0 || p.out) return;
+      // Comeback: wer früh rausfliegt, darf einmal mit halben Startchips zurück
+      if (S.settings.rebuyUntil && S.round < S.settings.rebuyUntil && !p.rebought) {
+        p.stack = Math.max(S.settings.schedule[0][1], Math.floor(S.settings.startStack / 2));
+        p.rebought = true;
+        toast(`${p.name} ist pleite – Comeback mit ${fmt(p.stack)} Chips!`);
+        return;
+      }
+      p.out = true;
+    });
   }
   const act = S.players.filter(inPlay);
   if ((isChips() && act.length < 2) || (S.settings.rounds && S.round >= S.settings.rounds)) return endGame();
@@ -342,7 +362,7 @@ function act(type, amount) {
   } else if (type === 'call') {
     putChips(p, Math.max(0, toCall));
   } else if (type === 'raise') {
-    const target = Math.min(amount, h.inRound + p.stack);
+    const target = Math.min(amount, maxToFor(p));
     if (target <= r.currentBet) { putChips(p, Math.max(0, toCall)); }
     else {
       const inc = target - r.currentBet;
@@ -672,6 +692,10 @@ function renderSetup() {
         <input type="number" min="1" step="1" value="${pr.startStack}" data-pref="startStack"></label>
       <label>Blinds steigen alle … Runden
         <input type="number" min="1" step="1" value="${pr.levelEvery}" data-pref="levelEvery"></label>
+      <label>Höchsteinsatz pro Frage <small>(in Big Blinds, 0 = unbegrenzt)</small>
+        <input type="number" min="0" step="1" value="${pr.cap}" data-pref="cap"></label>
+      <label>Comeback bis Runde <small>(wer vorher pleite ist, darf einmal mit halben Startchips zurück; 0 = aus)</small>
+        <input type="number" min="0" step="1" value="${pr.rebuyUntil}" data-pref="rebuyUntil"></label>
       <label class="full">Blind-Stufen (Small/Big)
         <input type="text" value="${esc(pr.schedule)}" data-pref="schedule"></label>
       <label>Anzahl Fragen <small>(0 = bis einer alles hat / offen)</small>
@@ -780,6 +804,7 @@ function stageContent() {
           <div class="blind-big"><div><small>Small Blind</small><b>${fmt(r.sb)}</b><span>${name(r.sbIdx)}</span></div>
           <div><small>Big Blind</small><b>${fmt(r.bb)}</b><span>${name(r.bbIdx)}</span></div></div>
           <p class="sub">Dealer-Button: <b>${name(S.dealer)}</b>. ${isChips() ? 'Die Blinds wurden automatisch gesetzt.' : 'Bitte die Blinds in die Mitte legen.'}</p>
+          ${capInfo() ? `<p class="sub cap-note">${capInfo()}</p>` : ''}
           ${primary('Frage stellen', 'data-autofocus')}
         </div>`;
     case 'question':
@@ -830,6 +855,7 @@ function renderBetting() {
       <div class="betbox">
         <div class="bet-title">Setzrunde ${k} <small>von 3</small></div>
         <p class="sub">Es beginnt <b>${esc(P(first).name)}</b>${k === 1 ? ' (links vom Big Blind)' : ' (links vom Dealer)'}, dann reihum im Uhrzeigersinn.</p>
+        ${capInfo() ? `<p class="sub cap-note">${capInfo()} – mehr darf in dieser Frage niemand einsetzen, auch nicht All-in.</p>` : ''}
         <p class="sub small">Einsätze bleiben <b>vor euch</b> liegen. Wenn alle gleich viel gesetzt oder gepasst haben, schiebt <b>${esc(P(S.dealer).name)}</b> (Dealer) alles in die Mitte.</p>
         ${primary(`Setzrunde beendet, ${nextLabel.charAt(0).toLowerCase() + nextLabel.slice(1)}`, 'data-autofocus')}
       </div>`;
@@ -846,9 +872,10 @@ function renderBetting() {
   }
   const p = P(r.toAct); const h = H(p);
   const toCall = Math.min(r.currentBet - h.inRound, p.stack);
-  const maxTo = h.inRound + p.stack;
+  const maxTo = maxToFor(p);
   const minTo = Math.min(r.currentBet === 0 ? r.bb : r.currentBet + r.minRaise, maxTo);
-  const canRaise = maxTo > r.currentBet && p.stack > toCall;
+  const canRaise = maxTo > r.currentBet && maxTo - h.inRound > toCall;
+  const atCap = maxTo < h.inRound + p.stack;
   const roundTo = (x) => Math.max(minTo, Math.min(maxTo, Math.round(x / r.sb) * r.sb));
   const potNow = pot();
   const half = roundTo(r.currentBet + (potNow + toCall) / 2);
@@ -856,6 +883,7 @@ function renderBetting() {
   return `
     <div class="betbox">
       <div class="bet-title">Setzrunde ${k} <small>von 3</small></div>
+      ${capInfo() ? `<p class="sub cap-note">${capInfo()}</p>` : ''}
       <div class="actor">
         <div class="actor-name">${esc(p.name)} <span>ist am Zug</span></div>
         <dl class="actor-meta"><div><dt>Stack</dt><dd>${fmt(p.stack)}</dd></div><div><dt>Gesetzt</dt><dd>${fmt(h.inRound)}</dd></div>${toCall > 0 ? `<div class="due"><dt>Zu zahlen</dt><dd>${fmt(toCall)}</dd></div>` : ''}</dl>
@@ -877,7 +905,7 @@ function renderBetting() {
           <button class="chip-btn" data-act="preset" data-v="${minTo}">Min ${fmt(minTo)}</button>
           <button class="chip-btn" data-act="preset" data-v="${half}">½ Pot ${fmt(half)}</button>
           <button class="chip-btn" data-act="preset" data-v="${full}">Pot ${fmt(full)}</button>
-          <button class="chip-btn allin" data-act="allin">All-in ${fmt(maxTo)}</button>
+          <button class="chip-btn allin" data-act="allin">${atCap ? 'Maximum' : 'All-in'} ${fmt(maxTo)}</button>
         </div>
       </div>` : ''}
     </div>`;
@@ -1098,7 +1126,8 @@ function renderRules() {
         <li><b>Ein Zug, ein Mal:</b> Chips auf einmal hinlegen. Erst 100 hinlegen und dann nochmal 200 nachschieben zählt nur als Mitgehen (kein „Nachlegen“).</li>
         <li><b>Nicht vordrängeln:</b> Erst handeln, wenn du dran bist.</li>
         <li><b>Zettel bleibt Zettel:</b> Nach dem Aufschreiben keine Änderung. Unleserlich oder zwei Zahlen = ungültig, der Spieler muss passen.</li>
-        <li><b>No-Limit:</b> Man darf jederzeit bis zu allen eigenen Chips setzen. Mehr als man vor sich hat, geht nicht (kein Geld nachkaufen während der Runde).</li>
+        <li><b>Höchsteinsatz pro Frage:</b> ${(S ? Number(S.settings.cap) : Number(getPrefs().cap)) > 0 ? `Pro Frage darf jeder insgesamt höchstens <b>${S ? Number(S.settings.cap) : Number(getPrefs().cap)} Big Blinds</b> einsetzen (Blinds mitgezählt) – über alle drei Setzrunden zusammen. Weil der Big Blind steigt, steigt auch das Limit. So fliegt niemand nach einer einzigen Frage raus.` : 'Ausgeschaltet (No-Limit): Man darf jederzeit alle eigenen Chips setzen.'} Mehr als man vor sich hat, geht nie.</li>
+        <li><b>Comeback:</b> ${(S ? Number(S.settings.rebuyUntil) : Number(getPrefs().rebuyUntil)) > 0 ? `Wer vor Runde ${S ? S.settings.rebuyUntil : getPrefs().rebuyUntil} pleite ist, darf einmal mit halben Startchips wieder einsteigen.` : 'Ausgeschaltet – wer pleite ist, ist raus.'}</li>
       </ul>`,
     sidepot: `
       <p>Wenn jemand <b>All-in</b> ist, aber andere mehr setzen, wird der Pot aufgeteilt. Grund: Du kannst von jedem Gegner nur so viel gewinnen, wie du selbst eingesetzt hast.</p>
@@ -1271,7 +1300,7 @@ document.addEventListener('click', (e) => {
       startGame({
         mode: pr.mode, names, startStack: Math.max(1, Number(pr.startStack) || 1000), schedule,
         levelEvery: Math.max(1, Number(pr.levelEvery) || 3), rounds: Math.max(0, Number(pr.rounds) || 0),
-        timer: Math.max(0, Number(pr.timer) || 0), tts: !!pr.tts, help: pr.help !== false, remote: pr.remote !== false, builtin: !!pr.builtin, cats: selectedCats(pr)
+        timer: Math.max(0, Number(pr.timer) || 0), tts: !!pr.tts, help: pr.help !== false, remote: pr.remote !== false, builtin: !!pr.builtin, cats: selectedCats(pr), cap: Math.max(0, Number(pr.cap) || 0), rebuyUntil: Math.max(0, Number(pr.rebuyUntil) || 0)
       });
       break;
     }
@@ -1280,11 +1309,11 @@ document.addEventListener('click', (e) => {
     case 'undo': undo(); break;
     case 'fold': act('fold'); break;
     case 'call': act('call'); break;
-    case 'allin': { const p = P(S.r.toAct); act('raise', H(p).inRound + p.stack); break; }
+    case 'allin': { const p = P(S.r.toAct); act('raise', maxToFor(p)); break; }
     case 'raise': {
       const v = parseNum($('#raise-to').value);
       const p = P(S.r.toAct); const h = H(p); const r = S.r;
-      const maxTo = h.inRound + p.stack;
+      const maxTo = maxToFor(p);
       const minTo = Math.min(r.currentBet === 0 ? r.bb : r.currentBet + r.minRaise, maxTo);
       if (isNaN(v) || v < minTo) return toast(`Mindestens ${fmt(minTo)}.`);
       act('raise', Math.min(v, maxTo));
