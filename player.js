@@ -63,29 +63,39 @@
     peer.on('disconnected', () => { setTimeout(() => { try { if (!peer.destroyed) peer.reconnect(); } catch { /* egal */ } }, 1000); });
     peer.on('error', (e) => {
       if (e.type === 'peer-unavailable') { status = 'nohost'; render(); retry(3000); }
-      else if (e.type === 'network' || e.type === 'server-error' || e.type === 'socket-error' || e.type === 'socket-closed') { status = 'error'; render(); retry(4000); }
+      else if (e.type === 'network' || e.type === 'server-error' || e.type === 'socket-error' || e.type === 'socket-closed') {
+        if (conn && conn.open) return retry(4000); // Spiel läuft direkt weiter, Server kommt im Hintergrund zurück
+        status = 'error'; render(); retry(4000);
+      }
     });
   }
   function retry(ms) {
     clearTimeout(retryTimer);
     retryTimer = setTimeout(() => {
       if (!peer || peer.destroyed) { peer = null; return boot(); }
-      if (peer.disconnected) { try { peer.reconnect(); } catch { /* egal */ } return retry(1500); }
+      if (peer.disconnected) { try { peer.reconnect(); } catch { /* egal */ } return retry(2000); }
+      // Direktverbindung steht noch (nur der Vermittlungsserver war kurz weg) → nichts tun
+      if (conn && conn.open) return;
       connect();
     }, ms);
   }
   function connect() {
-    if (conn) { try { conn.close(); } catch { /* egal */ } }
-    conn = peer.connect(PREFIX + room, { reliable: true });
-    conn.on('open', () => {
+    const old = conn;
+    conn = null;
+    if (old) { try { old.removeAllListeners(); old.close(); } catch { /* egal */ } }
+    const c = peer.connect(PREFIX + room, { reliable: true });
+    conn = c;
+    // Meldungen alter Verbindungen ignorieren – sonst schaukelt sich das Neuverbinden endlos auf
+    c.on('open', () => {
+      if (c !== conn) return;
       status = 'online';
       send({ t: 'hello', key: ctlKey || undefined });
       if (pid) send({ t: 'claim', pid, token });
       render();
     });
-    conn.on('data', onData);
-    conn.on('close', () => { status = 'nohost'; render(); retry(1500); });
-    conn.on('error', () => { status = 'nohost'; render(); retry(2000); });
+    c.on('data', (d) => { if (c === conn) onData(d); });
+    c.on('close', () => { if (c !== conn) return; status = 'nohost'; render(); retry(1500); });
+    c.on('error', () => { if (c !== conn) return; status = 'nohost'; render(); retry(2000); });
   }
   function send(m) { try { if (conn && conn.open) conn.send(m); } catch { /* egal */ } }
 

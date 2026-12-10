@@ -12,6 +12,16 @@ window.Remote = (() => {
   let err = '';
   let pendingRender = false;
   let retryAt = 0;
+  let wasOpen = false;
+  let reconnTimer = null;
+  function scheduleReconnect() {
+    clearTimeout(reconnTimer);
+    reconnTimer = setTimeout(() => {
+      if (!peer || peer.destroyed || !peer.disconnected) return;
+      try { peer.reconnect(); } catch { /* egal */ }
+      scheduleReconnect(); // so lange probieren, bis die Vermittlung wieder steht
+    }, 3000);
+  }
   let ctlOpen = false;
   document.addEventListener('toggle', (e) => { if (e.target.classList && e.target.classList.contains('ctl-join')) ctlOpen = e.target.open; }, true);
   const conns = new Map(); // connectionId -> { conn, pid }
@@ -69,25 +79,26 @@ window.Remote = (() => {
     if (typeof Peer === 'undefined') { status = 'error'; err = 'Verbindungs-Bibliothek konnte nicht geladen werden.'; return; }
     status = 'connecting';
     peer = new Peer(PREFIX + roomId(), peerOpts());
-    peer.on('open', () => { status = 'online'; err = ''; softRender(); });
+    wasOpen = false;
+    peer.on('open', () => { wasOpen = true; status = 'online'; err = ''; softRender(); });
     peer.on('connection', (c) => {
       const entry = { conn: c, pid: null };
       conns.set(c.connectionId, entry);
       c.on('open', () => send(entry));
       c.on('data', (d) => { try { onData(entry, d); } catch (e) { console.error(e); } });
-      c.on('close', () => { conns.delete(c.connectionId); softRender(); });
-      c.on('error', () => { conns.delete(c.connectionId); softRender(); });
+      const gone = () => { if (!conns.has(c.connectionId)) return; conns.delete(c.connectionId); if (entry.pid) softRender(); };
+      c.on('close', gone);
+      c.on('error', gone);
     });
-    peer.on('disconnected', () => {
-      status = 'connecting'; softRender();
-      setTimeout(() => { try { if (peer && !peer.destroyed) peer.reconnect(); } catch { /* egal */ } }, 1500);
-    });
+    peer.on('disconnected', () => { status = 'connecting'; softRender(); scheduleReconnect(); });
     peer.on('error', (e) => {
       if (e.type === 'unavailable-id') {
         // z. B. nach Neuladen: die alte Sitzung ist beim Server noch nicht abgemeldet
         err = 'Raum wird noch freigegeben – neuer Versuch …'; status = 'connecting';
         destroy(true); retryAt = Date.now() + 4000; setTimeout(start, 4100);
       } else if (e.type === 'network' || e.type === 'server-error' || e.type === 'socket-error' || e.type === 'socket-closed') {
+        // Verbundene Handys laufen direkt weiter – nur die Vermittlung neu aufbauen, nicht alles abreißen
+        if (wasOpen && peer && !peer.destroyed) { status = 'connecting'; scheduleReconnect(); return softRender(); }
         err = 'Keine Verbindung zum Vermittlungs-Server. Ist das Internet an?'; status = 'error';
         destroy(true); retryAt = Date.now() + 5000; setTimeout(start, 5100);
       } else if (e.type !== 'peer-unavailable') {
